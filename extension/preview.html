@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AssignmentPath · Interactive preview</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="preview.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header class="preview-controls">
+        <h1>AssignmentPath preview</h1>
+        <div class="preview-actions">
+          <label for="theme">Theme</label>
+          <select class="control" id="theme">
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+          <label for="outcome">Sample outcome</label>
+          <select class="control" id="outcome">
+            <option value="results">Results</option>
+            <option value="empty">No results</option>
+            <option value="limited">Limited coverage</option>
+            <option value="error">Scan failed</option>
+          </select>
+          <button class="control primary" id="open-sample" type="button">Open sample assignment</button>
+          <button class="control" id="refresh" type="button" hidden>Refresh materials</button>
+          <button class="control" id="retry" type="button" hidden>Retry incomplete scan</button>
+          <button class="control" id="close-panel" type="button" hidden>Close panel</button>
+        </div>
+      </header>
+
+      <div class="canvas-preview">
+        <img class="canvas-background" src="assets/canvas-background.png" width="1916" height="927"
+          alt="Sample Canvas assignment overview">
+        <section class="materials-panel" aria-labelledby="materials-heading" hidden>
+          <h2 id="materials-heading" tabindex="-1">Related Canvas Materials</h2>
+          <div class="divider" aria-hidden="true"></div>
+          <div class="loading-status" hidden>
+            <img class="spinner" data-icon="spinner" src="assets/spinner-light.svg" alt="">
+            <p>Looking for related materials…</p>
+          </div>
+          <ul class="skeletons" aria-hidden="true" hidden>
+            <li><span></span></li>
+            <li><span></span></li>
+          </ul>
+          <p class="panel-message" hidden></p>
+          <ul class="material-links" hidden></ul>
+        </section>
+      </div>
+      <p class="sr-only" role="status" id="announcement"></p>
+    </main>
+    <template id="material-link">
+      <li>
+        <a target="_blank" rel="noopener">
+          <span>Material Placeholder</span>
+          <img data-icon="arrow" src="assets/arrow-light.svg" alt="">
+        </a>
+      </li>
+    </template>
+  </body>
+</html>

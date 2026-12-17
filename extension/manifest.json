@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "AssignmentPath",
+  "version": "0.1.0",
+  "description": "An interactive preview of related Canvas materials.",
+  "action": {
+    "default_title": "AssignmentPath",
+    "default_popup": "popup.html"
+  }
+}
