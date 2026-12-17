@@ -1,0 +1,93 @@
+importScripts("canvas-routes.js");
+
+const clickLifetimeMs = 8000;
+const clicks = new Map();
+
+function recordClick(tabId, source, destination, route) {
+  const click = {
+    origin: destination.origin,
+    route,
+    sourceDocument: source,
+    started: false,
+    confirmed: null,
+  };
+  clicks.set(tabId, click);
+  setTimeout(() => {
+    if (clicks.get(tabId) === click) clicks.delete(tabId);
+  }, clickLifetimeMs);
+}
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  const source = canvasUrl(sender.url);
+  if (!source || sender.id !== chrome.runtime.id || sender.frameId !== 0
+    || sender.documentLifecycle !== "active" || !sender.documentId || !sender.tab) return;
+
+  const tabId = sender.tab.id;
+  if (message?.type === "canvas-click") {
+    const destination = canvasUrl(message.destination);
+    const route = canvasRoute(destination);
+    if (route && destination.origin === source.origin) {
+      recordClick(tabId, sender.documentId, destination, route);
+    }
+  }
+
+  if (message?.type === "canvas-overview-ready") {
+    const click = clicks.get(tabId);
+    const confirmed = click?.confirmed;
+    if (confirmed?.documentId === sender.documentId && click.origin === source.origin
+      && confirmed.path === canvasRoute(source)?.path) {
+      clicks.delete(tabId);
+      respond(confirmed.path);
+    }
+  }
+});
+
+chrome.webNavigation.onBeforeNavigate.addListener(({ frameId, tabId, url }) => {
+  const click = clicks.get(tabId);
+  if (frameId !== 0 || !click) return;
+  const destination = canvasUrl(url);
+  const route = canvasRoute(destination);
+
+  // A module item's own navigation must begin before its redirect can confirm an overview.
+  if (!click.confirmed && destination?.origin === click.origin && route) {
+    if (route.path === click.route.path) {
+      click.started = true;
+      return;
+    }
+    if (click.started && click.route.moduleItem && route.courseId === click.route.courseId && !route.moduleItem) return;
+  }
+  clicks.delete(tabId);
+});
+
+function confirmOverview(details, sameDocument) {
+  const click = clicks.get(details.tabId);
+  if (details.frameId !== 0 || !click || click.confirmed) return;
+
+  const destination = canvasUrl(details.url);
+  const route = canvasRoute(destination);
+  const qualifiers = details.transitionQualifiers;
+  const userNavigation = details.transitionType !== "reload"
+    && !qualifiers.includes("forward_back") && !qualifiers.includes("from_address_bar");
+  const expectedDocument = sameDocument ? details.documentId === click.sourceDocument
+    : click.started && details.documentId !== click.sourceDocument;
+  const expectedRoute = click.route.moduleItem
+    ? !sameDocument && qualifiers.includes("server_redirect") && route?.courseId === click.route.courseId
+    : route?.path === click.route.path;
+
+  if (details.documentLifecycle !== "active" || !userNavigation || !expectedDocument
+    || destination?.origin !== click.origin || !route || route.moduleItem || !expectedRoute) {
+    clicks.delete(details.tabId);
+    return;
+  }
+
+  click.confirmed = { documentId: details.documentId, path: route.path };
+  // The new document can also claim the confirmation when its content script starts.
+  chrome.tabs.sendMessage(details.tabId, { type: "canvas-overview-open", path: route.path },
+    { documentId: details.documentId }).then((accepted) => {
+    if (accepted && clicks.get(details.tabId) === click) clicks.delete(details.tabId);
+  }).catch(() => {});
+}
+
+chrome.webNavigation.onCommitted.addListener((details) => confirmOverview(details, false));
+chrome.webNavigation.onHistoryStateUpdated.addListener((details) => confirmOverview(details, true));
+chrome.tabs.onRemoved.addListener((tabId) => clicks.delete(tabId));

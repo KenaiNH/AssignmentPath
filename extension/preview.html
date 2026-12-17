@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>AssignmentPath · Interactive preview</title>
     <link rel="stylesheet" href="styles.css">
+    <script src="materials-panel.js" defer></script>
     <script src="preview.js" defer></script>
   </head>
   <body>
@@ -34,30 +35,7 @@
       <div class="canvas-preview">
         <img class="canvas-background" src="assets/canvas-background.png" width="1916" height="927"
           alt="Sample Canvas assignment overview">
-        <section class="materials-panel" aria-labelledby="materials-heading" hidden>
-          <h2 id="materials-heading" tabindex="-1">Related Canvas Materials</h2>
-          <div class="divider" aria-hidden="true"></div>
-          <div class="loading-status" hidden>
-            <img class="spinner" data-icon="spinner" src="assets/spinner-light.svg" alt="">
-            <p>Looking for related materials…</p>
-          </div>
-          <ul class="skeletons" aria-hidden="true" hidden>
-            <li><span></span></li>
-            <li><span></span></li>
-          </ul>
-          <p class="panel-message" hidden></p>
-          <ul class="material-links" hidden></ul>
-        </section>
       </div>
-      <p class="sr-only" role="status" id="announcement"></p>
     </main>
-    <template id="material-link">
-      <li>
-        <a target="_blank" rel="noopener">
-          <span>Material Placeholder</span>
-          <img data-icon="arrow" src="assets/arrow-light.svg" alt="">
-        </a>
-      </li>
-    </template>
   </body>
 </html>

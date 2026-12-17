@@ -1,8 +1,27 @@
 {
   "manifest_version": 3,
   "name": "AssignmentPath",
-  "version": "0.1.0",
-  "description": "An interactive preview of related Canvas materials.",
+  "version": "0.2.0",
+  "minimum_chrome_version": "106",
+  "description": "Shows sample related materials when you open a Canvas assignment or quiz.",
+  "permissions": ["webNavigation"],
+  "background": {
+    "service_worker": "canvas-navigation.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.instructure.com/*"],
+      "css": ["canvas-layout.css"],
+      "js": ["canvas-routes.js", "materials-panel.js", "canvas-content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["styles.css", "assets/*.svg", "sample-materials.html"],
+      "matches": ["https://*.instructure.com/*"]
+    }
+  ],
   "action": {
     "default_title": "AssignmentPath",
     "default_popup": "popup.html"

@@ -1,0 +1,16 @@
+#content-wrapper:has(> #assignmentpath-panel) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) min(42%, 350px);
+  column-gap: clamp(8px, 2vw, 20px);
+  padding-inline-end: clamp(8px, 2vw, 20px);
+}
+
+#content-wrapper:has(> #assignmentpath-panel) > #content {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+
+#content-wrapper:has(> #assignmentpath-panel) > :not(#content, #assignmentpath-panel) {
+  grid-column: 1 / -1;
+}

@@ -1,4 +1,4 @@
-:root {
+:root, .panel-root {
   color-scheme: light dark;
   --surface: #fff;
   --border: #d0d0d0;
@@ -12,11 +12,11 @@
   font-family: Inter, Arial, sans-serif;
 }
 
-:root[data-theme="light"] {
+:root[data-theme="light"], .panel-root[data-theme="light"] {
   color-scheme: light;
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"], .panel-root[data-theme="dark"] {
   color-scheme: dark;
   --surface: #111;
   --border: #404040;
@@ -27,6 +27,19 @@
   --link: #f7f7f7;
   --muted: #c2c2c2;
   --skeleton: #424242;
+}
+
+:host {
+  all: initial;
+  position: sticky;
+  inset-block-start: 12px;
+  align-self: start;
+  display: block;
+  min-inline-size: 0;
+  max-block-size: calc(100vh - 24px);
+  overflow: auto;
+  border-radius: 16px;
+  container: materials-sidebar / inline-size;
 }
 
 *, *::before, *::after {
@@ -119,17 +132,22 @@ h1, h2, p, ul {
   height: auto;
 }
 
-.materials-panel {
+.canvas-preview .panel-root {
   position: absolute;
   top: 32.47%;
   right: 2.09%;
+  width: 350px;
+}
+
+.materials-panel {
   display: grid;
   gap: 12px;
-  width: 350px;
+  width: 100%;
   padding: 20px 20px 19px;
   border: 1px solid var(--border);
   border-radius: 16px;
   background: var(--surface);
+  color: var(--heading);
 }
 
 .materials-panel[data-state="results"] {
@@ -240,6 +258,8 @@ h1, h2, p, ul {
 
 .sr-only {
   position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
   width: 1px;
   height: 1px;
   overflow: hidden;
@@ -247,8 +267,18 @@ h1, h2, p, ul {
   white-space: nowrap;
 }
 
-@media (max-width: 1120px) {
+@container materials-sidebar (max-width: 250px) {
   .materials-panel {
+    padding-inline: 12px;
+  }
+
+  .material-links a {
+    padding-inline: 8px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .canvas-preview .panel-root {
     position: static;
     width: min(350px, calc(100% - 24px));
     margin: 12px auto;
