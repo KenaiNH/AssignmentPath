@@ -1,0 +1,69 @@
+const utkCanvasOrigin = "https://utk.instructure.com";
+const utkCanvasFileOrigin = "https://inst-fs-iad-prod.inscloudgate.net";
+const utkCanvasDeliveryOrigin = "https://cdn.inst-fs-iad-prod.inscloudgate.net";
+const maxMaterialDownloadMs = 4500;
+
+function utkCanvasFileUrl(origin, value) {
+  if (origin !== utkCanvasOrigin || typeof value !== "string") return null;
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  const tokens = url.searchParams.getAll("token");
+  if (url.origin !== utkCanvasFileOrigin || url.username || url.password || url.hash || tokens.length !== 1 || !tokens[0]
+    || !/^\/files\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/[^/]+$/i.test(url.pathname)
+    || [...url.searchParams.keys()].some((key) => key !== "token")) return null;
+  return url;
+}
+
+function utkCanvasDeliveryUrl(endpoint, location) {
+  if (typeof location !== "string" || !location) return null;
+  let url;
+  try { url = new URL(location, endpoint); } catch { return null; }
+  return url.origin === utkCanvasDeliveryOrigin && !url.username && !url.password && !url.hash ? url : null;
+}
+
+async function readMaterialFileBytes(response, endpoint, format) {
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (!response.ok || response.redirected || response.url !== endpoint.href || !response.body
+    || !(contentType === materialFileMimeTypes[format] || contentType === "application/octet-stream"
+      || (format !== "pdf" && contentType === "application/zip"))
+    || Number(response.headers.get("content-length")) > maxMaterialDownloadBytes) {
+    await response.body?.cancel();
+    return null;
+  }
+
+  const chunks = [];
+  let size = 0;
+  const reader = response.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxMaterialDownloadBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const validHeader = format === "pdf" ? new TextDecoder().decode(bytes.subarray(0, 1024)).includes("%PDF-")
+    : bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+  return validHeader ? bytes : null;
+}
+
+function encodeCanvasMaterial(bytes) {
+  let data = "";
+  for (let offset = 0; offset < bytes.length; offset += 32768) {
+    data += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+  }
+  return btoa(data);
+}

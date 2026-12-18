@@ -7,6 +7,19 @@ const closeButton = document.querySelector("#close-panel");
 const panel = createMaterialsPanel((path) => path);
 document.querySelector(".canvas-preview").append(panel.element);
 
+const samplePanelDelayMs = 1100;
+const previewLinks = Array.from({ length: 6 }, (_, index) => ({
+  href: `sample-materials.html#material-${index + 1}`,
+  label: "Material Placeholder",
+  accessibleLabel: `Material Placeholder ${index + 1}`,
+}));
+const sampleOutcomes = {
+  results: { links: previewLinks },
+  limited: { links: previewLinks.slice(0, 3), status: "Showing partial results. Some materials were unavailable." },
+  empty: { status: "No related materials could be found." },
+  error: { status: "The materials scan could not be completed." },
+};
+
 let pendingTimer;
 let lastCompleted;
 
@@ -17,7 +30,14 @@ function updateTheme() {
 }
 
 function renderPanel(state, failedRefresh = false) {
-  panel.render(state, failedRefresh);
+  const outcome = sampleOutcomes[state];
+  if (failedRefresh) {
+    const status = outcome.links?.length ? "Refresh failed. Showing the previous materials."
+      : "Refresh failed. The previous scan found no related materials.";
+    panel.render("error", { ...outcome, status });
+  } else {
+    panel.render(state, outcome);
+  }
   refreshButton.hidden = failedRefresh || (state !== "results" && state !== "empty");
   retryButton.hidden = !failedRefresh && state !== "error" && state !== "limited";
   closeButton.hidden = state === "idle";

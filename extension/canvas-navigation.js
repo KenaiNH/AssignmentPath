@@ -1,4 +1,5 @@
-importScripts("canvas-routes.js");
+importScripts("canvas-routes.js", "material-links.js", "material-limits.js", "material-download.js",
+  "results-cache.js", "material-index.js", "document-parser.js");
 
 const clickLifetimeMs = 8000;
 const clicks = new Map();
@@ -23,6 +24,49 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     || sender.documentLifecycle !== "active" || !sender.documentId || !sender.tab) return;
 
   const tabId = sender.tab.id;
+  if (message?.type === "canvas-results") {
+    const target = verifiedResultsTarget(source, message.target);
+    if (!target) return;
+
+    let operation;
+    switch (message.action) {
+      case "open":
+      case "refresh":
+        operation = beginCanvasResults(target, message.action === "refresh");
+        break;
+      case "commit":
+        operation = commitCanvasResults(target, message.token, message.result);
+        break;
+      case "release":
+        operation = releaseCanvasResults(target, message.token);
+        break;
+      case "clear":
+        operation = clearCourseResults(target);
+        break;
+      case "material-open":
+        operation = beginMaterialExtraction(target, message.scanToken, message.source);
+        break;
+      case "material-commit":
+        operation = commitMaterialExtraction(target, message.scanToken, message.source, message.token, message.extraction);
+        break;
+      case "material-release":
+        operation = releaseMaterialExtraction(target, message.scanToken, message.source, message.token);
+        break;
+      case "extract-document":
+        operation = withResultsRecord(target, (saved) => requireResultsClaim(saved, message.scanToken))
+          .then(() => parseCanvasDocument(message.format, message.data));
+        break;
+      case "extract-hosted-document":
+        operation = withResultsRecord(target, (saved) => requireResultsClaim(saved, message.scanToken))
+          .then(() => parseHostedCanvasDocument(target.origin, message.format, message.url));
+        break;
+      default:
+        return;
+    }
+    operation.then((result) => respond({ ok: true, result }), () => respond({ ok: false }));
+    return true;
+  }
+
   if (message?.type === "canvas-click") {
     const destination = canvasUrl(message.destination);
     const route = canvasRoute(destination);

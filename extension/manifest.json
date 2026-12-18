@@ -3,8 +3,15 @@
   "name": "AssignmentPath",
   "version": "0.2.0",
   "minimum_chrome_version": "106",
-  "description": "Shows sample related materials when you open a Canvas assignment or quiz.",
-  "permissions": ["webNavigation"],
+  "description": "Finds related course materials when you open a Canvas assignment or quiz.",
+  "icons": {
+    "16": "assets/icons/logo-mini-16.png",
+    "32": "assets/icons/logo-mini-32.png",
+    "48": "assets/icons/logo-mini-48.png",
+    "128": "assets/icons/logo-mini-128.png"
+  },
+  "permissions": ["webNavigation", "webRequest", "offscreen"],
+  "host_permissions": ["https://inst-fs-iad-prod.inscloudgate.net/*", "https://cdn.inst-fs-iad-prod.inscloudgate.net/*"],
   "background": {
     "service_worker": "canvas-navigation.js"
   },
@@ -12,17 +19,22 @@
     {
       "matches": ["https://*.instructure.com/*"],
       "css": ["canvas-layout.css"],
-      "js": ["canvas-routes.js", "materials-panel.js", "canvas-content.js"],
+      "js": ["canvas-routes.js", "canvas-api.js", "material-links.js", "material-limits.js", "material-download.js", "canvas-discovery.js", "material-extraction.js", "material-ranking.js", "materials-panel.js", "canvas-content.js"],
       "run_at": "document_start"
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["styles.css", "assets/*.svg", "sample-materials.html"],
+      "resources": ["styles.css", "assets/*.svg"],
       "matches": ["https://*.instructure.com/*"]
     }
   ],
   "action": {
+    "default_icon": {
+      "16": "assets/icons/logo-mini-16.png",
+      "24": "assets/icons/logo-mini-24.png",
+      "32": "assets/icons/logo-mini-32.png"
+    },
     "default_title": "AssignmentPath",
     "default_popup": "popup.html"
   }

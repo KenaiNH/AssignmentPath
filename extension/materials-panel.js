@@ -1,12 +1,3 @@
-const samplePanelDelayMs = 1100;
-
-const sampleOutcomes = {
-  results: { count: 6, announcement: "Six related materials found." },
-  limited: { count: 3, message: "Showing partial results. Some materials were unavailable." },
-  empty: { count: 0, message: "No related materials could be found." },
-  error: { count: 0, message: "The materials scan could not be completed." },
-};
-
 function createMaterialsPanel(resourceUrl) {
   const element = document.createElement("div");
   element.className = "panel-root";
@@ -24,12 +15,17 @@ function createMaterialsPanel(resourceUrl) {
       </ul>
       <p class="panel-message" hidden></p>
       <ul class="material-links" hidden></ul>
+      <p class="panel-message scan-date" hidden>Scanned <time></time></p>
+      <div class="panel-actions" hidden>
+        <button class="control refresh-materials" type="button">Refresh materials</button>
+        <button class="control clear-course-results" type="button">Clear saved course results</button>
+      </div>
     </section>
     <p class="sr-only" role="status"></p>
     <template>
       <li>
         <a target="_blank" rel="noopener">
-          <span>Material Placeholder</span>
+          <span class="material-text"><span class="material-label"></span><small hidden></small></span>
           <img data-icon="arrow" width="14" height="14" alt="">
         </a>
       </li>
@@ -43,44 +39,60 @@ function createMaterialsPanel(resourceUrl) {
   const materialsList = element.querySelector(".material-links");
   const template = element.querySelector("template");
   const announcement = element.querySelector("[role='status']");
+  const scanDate = element.querySelector(".scan-date");
+  const time = scanDate.querySelector("time");
+  const actions = element.querySelector(".panel-actions");
+  const refresh = actions.querySelector(".refresh-materials");
+  const clear = actions.querySelector(".clear-course-results");
 
-  for (let number = 1; number <= sampleOutcomes.results.count; number += 1) {
-    const row = template.content.cloneNode(true);
-    const link = row.querySelector("a");
-    link.href = resourceUrl(`sample-materials.html#material-${number}`);
-    link.setAttribute("aria-label", `Material Placeholder ${number} (opens in a new tab)`);
-    materialsList.append(row);
+  function setIcon(icon) {
+    const theme = element.dataset.theme ?? "light";
+    icon.src = resourceUrl(`assets/${icon.dataset.icon}-${theme}.svg`);
   }
 
   function setTheme(theme) {
     element.dataset.theme = theme;
-    for (const icon of panel.querySelectorAll("[data-icon]")) {
-      icon.src = resourceUrl(`assets/${icon.dataset.icon}-${theme}.svg`);
-    }
+    for (const icon of panel.querySelectorAll("[data-icon]")) setIcon(icon);
   }
 
-  function render(state, failedRefresh = false) {
+  function render(state, {
+    links = [], status = "", scannedAt, canRefresh = false, canClear = false, refreshLabel = "Refresh materials",
+  } = {}) {
     const loading = state === "loading";
-    const outcome = sampleOutcomes[state];
-    const count = outcome?.count ?? 0;
-    let panelMessage = outcome?.message ?? "";
-
-    if (failedRefresh) {
-      panelMessage = count ? "Refresh failed. Showing the previous materials."
-        : "Refresh failed. The previous scan found no related materials.";
-    }
-
     panel.hidden = state === "idle";
-    panel.dataset.state = failedRefresh ? "error" : state;
+    panel.dataset.state = state;
     loadingStatus.hidden = !loading;
     skeletons.hidden = !loading;
-    message.textContent = panelMessage;
-    message.hidden = !panelMessage;
-    materialsList.hidden = count === 0;
-    Array.from(materialsList.children).forEach((row, index) => { row.hidden = index >= count; });
+    message.textContent = status;
+    message.hidden = !status;
+    materialsList.replaceChildren();
+    for (const material of links) {
+      const row = template.content.cloneNode(true);
+      const link = row.querySelector("a");
+      link.href = material.href;
+      link.setAttribute("aria-label", `${material.accessibleLabel ?? material.label} (opens in a new tab)`);
+      row.querySelector(".material-label").textContent = material.label;
+      const reason = row.querySelector("small");
+      reason.textContent = material.reason ?? "";
+      reason.hidden = !material.reason;
+      if (material.reason) link.setAttribute("aria-description", material.reason);
+      setIcon(row.querySelector("[data-icon]"));
+      materialsList.append(row);
+    }
+    materialsList.hidden = links.length === 0;
+    scanDate.hidden = !scannedAt;
+    if (scannedAt) {
+      const date = new Date(scannedAt);
+      time.dateTime = date.toISOString();
+      time.textContent = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    }
+    actions.hidden = !canRefresh && !canClear;
+    refresh.hidden = !canRefresh;
+    refresh.textContent = refreshLabel;
+    clear.hidden = !canClear;
     announcement.textContent = loading ? loadingStatus.textContent.trim()
-      : panelMessage || outcome?.announcement || "";
+      : status || (links.length ? `${links.length} related materials found.` : "");
   }
 
-  return { element, heading, render, setTheme };
+  return { element, heading, refresh, clear, render, setTheme };
 }

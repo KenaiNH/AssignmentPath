@@ -1,0 +1,214 @@
+const maxMaterialDownloads = 4;
+const extractionBudgetMs = 15000;
+const canvasFileRedirect = Symbol("Canvas file download redirected");
+
+class CanvasMaterialDownloadError extends Error {
+  constructor(cause, rateLimited = cause instanceof CanvasApiError && cause.status === 429) {
+    super("Material download was interrupted.", { cause });
+    this.rateLimited = rateLimited;
+  }
+}
+
+function extractCanvasHtmlText(html) {
+  const content = canvasHtmlTemplate(typeof html === "string" ? html : "");
+  for (const element of content.querySelectorAll("script, style, template, noscript, iframe, object, embed, audio, video, svg, [hidden], [aria-hidden='true']")) {
+    element.remove();
+  }
+  for (const element of content.querySelectorAll("[style]")) {
+    if (element.style?.display === "none" || element.style?.visibility === "hidden") element.remove();
+  }
+  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+  let text = "";
+  let truncated = typeof html === "string" && html.length > maxOverviewHtmlLength;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const fragment = node.data.replace(/\s+/g, " ").trim();
+    if (!fragment) continue;
+    const separator = text ? " " : "";
+    const remaining = maxMaterialText - text.length;
+    if (fragment.length + separator.length > remaining) {
+      text += `${separator}${fragment}`.slice(0, remaining);
+      truncated = true;
+      break;
+    }
+    text += separator + fragment;
+  }
+  return { segments: text ? [{ text }] : [], truncated };
+}
+
+function canvasMaterialDownloadUrl(target, candidate) {
+  const canonical = new URL(`/courses/${target.courseId}/files/${candidate.id}/download`, target.origin);
+  if (typeof candidate.metadata.downloadUrl !== "string" || !candidate.metadata.downloadUrl) return canonical;
+  try {
+    const endpoint = new URL(candidate.metadata.downloadUrl, target.origin);
+    const path = endpoint.pathname.replace(/\/$/, "");
+    if (endpoint.protocol === "https:" && endpoint.origin === target.origin && !endpoint.username && !endpoint.password
+      && !endpoint.hash && (path === canonical.pathname || path === `/files/${candidate.id}/download`)) return endpoint;
+  } catch {
+    // The course link can still be ranked from its metadata.
+  }
+  return null;
+}
+
+function canvasFileFormat(candidate) {
+  const mediaType = typeof candidate.metadata.contentType === "string"
+    ? candidate.metadata.contentType.split(";", 1)[0].trim().toLowerCase() : "";
+  const mimeFormat = Object.keys(materialFileMimeTypes).find((format) => materialFileMimeTypes[format] === mediaType);
+  if (mimeFormat) return mimeFormat;
+  for (const name of [candidate.metadata.filename, candidate.label]) {
+    const extension = typeof name === "string" ? /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() : undefined;
+    if (Object.hasOwn(materialFileMimeTypes, extension)) return extension;
+  }
+  return undefined;
+}
+
+async function readCanvasMaterialFile(target, candidate, format, signal) {
+  if (!Object.hasOwn(materialFileMimeTypes, format)) return null;
+  const endpoint = canvasMaterialDownloadUrl(target, candidate);
+  if (!endpoint || Number(candidate.metadata.size) > maxMaterialDownloadBytes) return null;
+  const response = await fetch(endpoint, {
+    method: "GET", mode: "same-origin", credentials: "same-origin", redirect: "manual", cache: "no-store", signal,
+  });
+  if (response.type === "opaqueredirect") return canvasFileRedirect;
+  if (response.status === 401) throw new CanvasVerificationError(canvasSignInMessage);
+  if (response.status === 429 || response.status >= 500) {
+    await response.body?.cancel();
+    throw new CanvasApiError(response);
+  }
+  return readMaterialFileBytes(response, endpoint, format);
+}
+
+async function resolveUtkMaterialDownload(target, candidate, signal) {
+  if (target.origin !== utkCanvasOrigin || canvasId(candidate.id) !== candidate.id) return null;
+  try {
+    const { data } = await readCanvasApi(target.origin, `/api/v1/files/${candidate.id}/public_url`, signal);
+    return utkCanvasFileUrl(target.origin, data?.public_url);
+  } catch (error) {
+    if (error instanceof CanvasApiError && [403, 404, 410].includes(error.status)) return null;
+    throw error;
+  }
+}
+
+async function canvasMaterialVersion(candidate, format) {
+  const { type, id, metadata } = candidate;
+  if (type === "page" && metadata.pageId && typeof metadata.body === "string") {
+    let version = metadata.updatedAt;
+    if (typeof version !== "string" || !Number.isFinite(Date.parse(version))) {
+      const bytes = new TextEncoder().encode(metadata.body.slice(0, maxOverviewHtmlLength));
+      const hash = await crypto.subtle.digest("SHA-256", bytes);
+      version = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
+    return { type, id: metadata.pageId, format, version };
+  }
+  if (type === "file" && Number.isFinite(Date.parse(metadata.updatedAt)) && Number.isSafeInteger(Number(metadata.size))
+    && metadata.size != null && Number(metadata.size) > 0) {
+    return { type, id, format, version: `${metadata.updatedAt}:${metadata.size}` };
+  }
+  return null;
+}
+
+async function requireCanvasScanUser(target, signal) {
+  if (await readCanvasUserId(target.origin, signal) !== target.userId) {
+    throw new CanvasVerificationError("Your Canvas account changed. Reopen the assignment or quiz.");
+  }
+}
+
+async function extractCanvasMaterials(target, candidates, scanToken, signal) {
+  const deadline = Date.now() + extractionBudgetMs;
+  const texts = new Map();
+  let limited = false;
+  let interrupted = false;
+  let rateLimited = false;
+  let downloads = 0;
+  let checkedPages = false;
+
+  async function downloadMaterial(candidate, format) {
+    if (rateLimited || downloads >= maxMaterialDownloads || Date.now() >= deadline) return null;
+    if (!canvasMaterialDownloadUrl(target, candidate) || Number(candidate.metadata.size) > maxMaterialDownloadBytes) return null;
+    downloads += 1;
+    const controller = new AbortController();
+    const abortDownload = () => controller.abort();
+    signal.addEventListener("abort", abortDownload, { once: true });
+    const timeout = setTimeout(abortDownload, Math.min(maxMaterialDownloadMs, deadline - Date.now()));
+    let bytes;
+    let hostedUrl;
+    try {
+      bytes = await readCanvasMaterialFile(target, candidate, format, controller.signal);
+      if (bytes === canvasFileRedirect) hostedUrl = await resolveUtkMaterialDownload(target, candidate, controller.signal);
+    } catch (error) {
+      if (signal.aborted || error instanceof CanvasVerificationError) throw error;
+      throw new CanvasMaterialDownloadError(error);
+    } finally {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abortDownload);
+    }
+    signal.throwIfAborted();
+    if (!bytes || Date.now() >= deadline) return null;
+    let text;
+    if (bytes === canvasFileRedirect) {
+      if (!hostedUrl) return null;
+      const hosted = await messageResultsCache(target, "extract-hosted-document", { scanToken, format, url: hostedUrl.href });
+      if (hosted.retryStatus) throw new CanvasMaterialDownloadError(undefined, hosted.retryStatus === 429);
+      text = hosted.extracted;
+    } else {
+      text = await messageResultsCache(target, "extract-document", { scanToken, format, data: encodeCanvasMaterial(bytes) });
+    }
+    await requireCanvasScanUser(target, signal);
+    return text;
+  }
+
+  for (const candidate of candidates) {
+    signal.throwIfAborted();
+    const page = candidate.type === "page" && typeof candidate.metadata.body === "string";
+    const format = page ? "page" : candidate.type === "file" ? canvasFileFormat(candidate) : undefined;
+    if (!format) continue;
+
+    const source = await canvasMaterialVersion(candidate, format);
+    let token;
+    let indexed = false;
+    try {
+      let extraction;
+      if (source) {
+        let claim = await messageResultsCache(target, "material-open", { scanToken, source });
+        while (claim.busy && Date.now() < deadline) {
+          await waitForCanvas(300, signal);
+          claim = await messageResultsCache(target, "material-open", { scanToken, source });
+        }
+        if (claim.busy) {
+          limited = true;
+          continue;
+        }
+        token = claim.token;
+        extraction = claim.extracted;
+      }
+
+      if (!extraction && page) {
+        if (!checkedPages) {
+          await requireCanvasScanUser(target, signal);
+          checkedPages = true;
+        }
+        extraction = extractCanvasHtmlText(candidate.metadata.body);
+      } else if (!extraction) {
+        extraction = await downloadMaterial(candidate, format);
+      }
+      signal.throwIfAborted();
+      if (!extraction || extraction.truncated || (!page && !extraction.segments.length)) limited = true;
+      if (extraction) texts.set(candidate, extraction.segments);
+      if (token && extraction) {
+        await messageResultsCache(target, "material-commit", { scanToken, source, token, extraction });
+        indexed = true;
+      }
+    } catch (error) {
+      if (signal.aborted || error instanceof CanvasVerificationError) throw error;
+      limited = true;
+      if (error instanceof CanvasMaterialDownloadError) {
+        interrupted = true;
+        rateLimited ||= error.rateLimited;
+      }
+    } finally {
+      if (token && !indexed) {
+        await messageResultsCache(target, "material-release", { scanToken, source, token }).catch(() => {});
+      }
+    }
+  }
+  return { texts, limited, interrupted };
+}

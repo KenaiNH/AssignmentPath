@@ -1,0 +1,236 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const { runInNewContext } = require("node:vm");
+
+const scripts = ["canvas-routes.js", "material-links.js", "results-cache.js"]
+  .map((file) => readFileSync(join(__dirname, "..", "extension", file), "utf8"))
+  .join("\n");
+const { verifiedResultsTarget, materialPath, normalizeResults } = runInNewContext(
+  `${scripts}\n({ verifiedResultsTarget, materialPath, normalizeResults });`, { URL },
+);
+const target = {
+  origin: "https://example.instructure.com", userId: "2", courseId: "21", targetType: "assignment", targetId: "50",
+};
+
+test("bounds cache access to the verified sender's Canvas overview", () => {
+  const assignment = new URL("/courses/21/assignments/50", target.origin);
+  const quiz = new URL("/courses/21/quizzes/90", target.origin);
+  const alias = { ...target, targetType: "quiz", targetId: "90" };
+  assert.deepEqual({ ...verifiedResultsTarget(assignment, target) }, target);
+  assert.deepEqual(verifiedResultsTarget(assignment, alias), verifiedResultsTarget(quiz, alias));
+  assert.equal(verifiedResultsTarget(quiz, target), null);
+  assert.equal(verifiedResultsTarget(quiz, { ...alias, targetId: "49" }), null);
+  for (const fields of [
+    { targetId: "51" }, { origin: "https://other.instructure.com" }, { courseId: "22" }, { userId: null },
+  ]) {
+    assert.equal(verifiedResultsTarget(assignment, { ...target, ...fields }), null);
+  }
+  assert.equal(verifiedResultsTarget(new URL(`${quiz.href}/take`), alias), null);
+});
+
+test("stores stable resource identifiers and strips extra data from material records", () => {
+  const material = { type: "file", id: "22", label: "Lecture slides", reason: "Same module" };
+  const result = normalizeResults(target, {
+    links: [{ ...material, href: "https://download.example/file?verifier=secret" }],
+    scannedAt: 100,
+    coverage: "complete",
+    rankingVersion: "test-1",
+  });
+  assert.deepEqual({ ...result.links[0] }, material);
+  assert.equal(materialPath(result.links[0], target.courseId), "/courses/21/files/22");
+  assert.equal(materialPath({ type: "page", id: "course-guide" }, target.courseId), "/courses/21/pages/course-guide");
+  assert.equal(materialPath({ type: "page", id: "guide?verifier=secret" }, target.courseId), null);
+  assert.equal(materialPath({ type: "page", id: ".." }, target.courseId), null);
+  assert.equal(materialPath({ type: "file", id: "https://download.example/file" }, target.courseId), null);
+});
+
+function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, extract, sendClick, search = "" }) {
+  const content = readFileSync(join(__dirname, "..", "extension", "canvas-content.js"), "utf8");
+  const path = "/courses/21/assignments/50";
+  const calls = [];
+  const renders = [];
+  const events = new Map();
+  let removed = false;
+  class TestAnchor {
+    href = `${target.origin}${path}${search}`;
+    hasAttribute(name) { return name === "href"; }
+    getAttribute() { return "_self"; }
+  }
+  const runtime = {
+    id: "test-extension",
+    onMessage: { addListener() {} },
+    sendMessage(message) {
+      if (message.type === "canvas-click" && sendClick) return sendClick(message);
+      if (message.type !== "canvas-results") return Promise.resolve();
+      calls.push(message);
+      return Promise.resolve(sendMessage(message));
+    },
+  };
+  const flow = runInNewContext(`${scripts}\n${content}\n({
+    run: (action) => runCanvasResults(currentPanel, action),
+    setPanel: (request) => { currentPanel = request; },
+    stopped: () => canvasListeners.signal.aborted,
+  });`, {
+    URL, AbortController, setTimeout, clearTimeout,
+    location: { href: `${target.origin}${path}${search}`, origin: target.origin },
+    document: { addEventListener: (name, listener) => events.set(name, listener) },
+    HTMLAnchorElement: TestAnchor,
+    window: { addEventListener() {} },
+    navigation: { addEventListener() {} },
+    matchMedia: () => ({ addEventListener() {} }),
+    canvasAccessMessage: "Access error",
+    CanvasVerificationError: class extends Error {},
+    canvasDiscoveryTimeoutMs: 25000,
+    verifyCanvasOverview: async () => ({ target: verifyTarget(), overview: { path } }),
+    discoverCanvasMaterials: discover,
+    requireCanvasScanUser: async (scope) => assert.equal(userId, scope.userId),
+    extractCanvasMaterials: extract ?? (async () => ({ texts: new Map(), limited: false })),
+    rankCanvasMaterials: (_overview, candidates) => candidates,
+    canvasRankingVersion: "canvas-content-1",
+    chrome: { runtime },
+  });
+  const controller = new AbortController();
+  flow.setPanel({
+    path, controller, host: { remove() { removed = true; } },
+    panel: { render: (state, details) => renders.push({ state, details }) },
+  });
+  const click = () => events.get("click")({ isTrusted: true, button: 0, composedPath: () => [new TestAnchor()] });
+  return { ...flow, calls, renders, click, runtime, signal: controller.signal, removed: () => removed };
+}
+
+test("a content script left open during an extension reload handles a synchronous messaging error", () => {
+  const flow = mockCanvasResultsFlow({
+    sendClick() { throw new Error("Extension context invalidated."); },
+  });
+  assert.doesNotThrow(flow.click);
+  assert.equal(flow.stopped(), true);
+  assert.equal(flow.signal.aborted, true);
+  assert.equal(flow.removed(), true);
+});
+
+test("an invalidated cache request unwinds the panel and stops further work", async () => {
+  let clicks = 0;
+  const flow = mockCanvasResultsFlow({
+    verifyTarget: () => target,
+    search: "?return_to=https%3A%2F%2Fexample.instructure.com%2Fcalendar%23view_name%3Dmonth",
+    sendMessage: () => Promise.reject(new Error("Extension context invalidated.")),
+    sendClick: () => { clicks += 1; },
+  });
+  await flow.run("open");
+  flow.click();
+  assert.deepEqual(flow.calls.map(({ action }) => action), ["open"]);
+  assert.deepEqual(flow.renders.map(({ state }) => state), ["loading"]);
+  assert.equal(flow.stopped(), true);
+  assert.equal(flow.removed(), true);
+  assert.equal(clicks, 0);
+});
+
+test("a detached Chrome runtime stops the panel before it can start another scan", async () => {
+  const flow = mockCanvasResultsFlow({ verifyTarget: () => assert.fail("Detached context verified Canvas.") });
+  delete flow.runtime.id;
+  await flow.run("open");
+  assert.equal(flow.stopped(), true);
+  assert.equal(flow.signal.aborted, true);
+  assert.equal(flow.removed(), true);
+  assert.equal(flow.calls.length, 0);
+  assert.equal(flow.renders.length, 0);
+});
+
+test("a malformed result cannot crash the panel or produce a bogus Canvas link", async () => {
+  const saved = {
+    links: [null, { type: "file", id: "bad", label: "Invalid" }, { type: "file", id: "42", label: "Course guide" }],
+    scannedAt: "invalid date",
+    coverage: "complete",
+  };
+  const flow = mockCanvasResultsFlow({ verifyTarget: () => target, sendMessage: () => ({ ok: true, result: { result: saved } }) });
+  await flow.run("open");
+
+  const rendered = flow.renders.at(-1);
+  assert.deepEqual(Array.from(rendered.details.links, ({ href }) => href), [`${target.origin}/courses/21/files/42`]);
+  assert.equal(rendered.details.scannedAt, undefined);
+  assert.match(rendered.details.status, /could not be displayed/);
+});
+
+test("uses the verified account to reopen results and withholds them if that account changes", async () => {
+  let verifiedTarget = target;
+  const saved = { links: [], scannedAt: 100, coverage: "complete", rankingVersion: "test-1" };
+  const flow = mockCanvasResultsFlow({
+    verifyTarget: () => verifiedTarget,
+    sendMessage: ({ action }) => action === "open" ? { ok: true, result: { result: saved } } : { ok: false },
+  });
+  await flow.run("open");
+  assert.equal(flow.calls[0].target, target);
+  assert.equal(flow.renders.at(-1).state, "empty");
+  assert.equal(flow.renders.at(-1).details.scannedAt, saved.scannedAt);
+  await flow.run("refresh");
+  assert.equal(flow.renders.at(-1).details.scannedAt, saved.scannedAt);
+  assert.match(flow.renders.at(-1).details.status, /previous scan/);
+
+  verifiedTarget = { ...target, userId: "3" };
+  await flow.run("refresh");
+  assert.equal(flow.calls.length, 2);
+  assert.equal(flow.renders.at(-1).state, "error");
+  assert.match(flow.renders.at(-1).details.status, /account changed/);
+  assert.equal(flow.renders.at(-1).details.scannedAt, undefined);
+});
+
+test("discovers and saves stable course links on a miss before rendering them", async () => {
+  const links = [{ type: "file", id: "42", label: "Course guide", reason: "Linked in the overview" }];
+  const completed = { links, scannedAt: 100, coverage: "complete", rankingVersion: "canvas-discovery-1" };
+  const flow = mockCanvasResultsFlow({
+    verifyTarget: () => target,
+    userId: target.userId,
+    discover: async () => ({ result: completed, candidates: links, incomplete: false }),
+    sendMessage: ({ action, token, result }) => {
+      if (action === "open") return { ok: true, result: { token: "scan-1" } };
+      assert.equal(action, "commit");
+      assert.equal(token, "scan-1");
+      assert.equal(result.links, completed.links);
+      assert.equal(result.rankingVersion, "canvas-content-1");
+      return { ok: true, result };
+    },
+  });
+  await flow.run("open");
+  assert.deepEqual(flow.calls.map(({ action }) => action), ["open", "commit"]);
+  const rendered = flow.renders.at(-1);
+  assert.equal(rendered.state, "results");
+  assert.equal(rendered.details.links[0].href, `${target.origin}/courses/21/files/42`);
+  assert.equal(rendered.details.scannedAt >= completed.scannedAt, true);
+});
+
+test("displays usable partial links without saving an interrupted scan", async () => {
+  const links = [{ type: "page", id: "course-guide", label: "Course guide", reason: "Linked in the overview" }];
+  const partial = { links, scannedAt: 100, coverage: "limited", rankingVersion: "canvas-discovery-1" };
+  const flow = mockCanvasResultsFlow({
+    verifyTarget: () => target,
+    userId: target.userId,
+    discover: async () => ({ result: partial, incomplete: true }),
+    sendMessage: ({ action }) => action === "open" ? { ok: true, result: { token: "scan-1" } } : { ok: true },
+  });
+  await flow.run("open");
+  assert.deepEqual(flow.calls.map(({ action }) => action), ["open", "release"]);
+  const rendered = flow.renders.at(-1);
+  assert.equal(rendered.details.links[0].href, `${target.origin}/courses/21/pages/course-guide`);
+  assert.equal(rendered.details.scannedAt, undefined);
+});
+
+test("an interrupted PDF download during refresh preserves the previously ranked list", async () => {
+  const previous = { links: [{ type: "file", id: "11", label: "Old ranking", reason: "PDF page 2 matches" }],
+    scannedAt: 100, coverage: "complete", rankingVersion: "canvas-content-1" };
+  const provisional = { links: [], scannedAt: 200, coverage: "complete", rankingVersion: "canvas-discovery-1" };
+  const flow = mockCanvasResultsFlow({
+    verifyTarget: () => target,
+    userId: target.userId,
+    discover: async () => ({ result: provisional, candidates: [], incomplete: false }),
+    extract: async () => ({ texts: new Map(), limited: true, interrupted: true }),
+    sendMessage: ({ action }) => action === "refresh" ? { ok: true, result: { token: "scan-2", result: previous } } : { ok: true },
+  });
+  await flow.run("refresh");
+  assert.deepEqual(flow.calls.map(({ action }) => action), ["refresh", "release"]);
+  const rendered = flow.renders.at(-1);
+  assert.equal(rendered.details.links[0].label, "Old ranking");
+  assert.equal(rendered.details.scannedAt, previous.scannedAt);
+  assert.match(rendered.details.status, /Text extraction was interrupted/);
+});

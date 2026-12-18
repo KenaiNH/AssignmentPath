@@ -8,6 +8,11 @@ function canvasUrl(value) {
   }
 }
 
+function canvasId(value) {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  return typeof value === "string" && /^[1-9]\d*$/.test(value) ? value : null;
+}
+
 function canvasRoute(url) {
   if (!url) return null;
   const path = url.pathname.replace(/\/$/, "");
@@ -15,5 +20,6 @@ function canvasRoute(url) {
   if (!match || url.searchParams.has("attempt") || url.searchParams.has("preview")
     || url.searchParams.get("display") === "borderless") return null;
 
-  return { path, courseId: match[1], moduleItem: match[2] === "modules/items" };
+  const [, courseId, resource, targetId] = match;
+  return { path, courseId, resource, targetId, moduleItem: resource === "modules/items" };
 }

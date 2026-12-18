@@ -77,7 +77,7 @@ h1, h2, p, ul {
   margin-bottom: 12px;
 }
 
-.preview-controls, .preview-actions {
+.preview-controls, .preview-actions, .panel-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -89,7 +89,7 @@ h1, h2, p, ul {
   border-bottom: 1px solid var(--divider);
 }
 
-.preview-actions {
+.preview-actions, .panel-actions {
   gap: 8px;
   font-size: 14px;
 }
@@ -231,6 +231,12 @@ h1, h2, p, ul {
 
 .material-links a span {
   overflow-wrap: anywhere;
+}
+
+.material-links small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .material-links a:hover {
