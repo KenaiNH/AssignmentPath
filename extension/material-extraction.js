@@ -56,11 +56,11 @@ function canvasFileFormat(candidate) {
 function materialExtractionOrder(target, candidates) {
   const downloadable = (candidate) => candidate.type === "file" && canvasFileFormat(candidate)
     && !(Number(candidate.metadata.size) > maxMaterialDownloadBytes) && canvasMaterialDownloadUrl(target, candidate);
-  const fileFromCourse = candidates.find((candidate) => ["filename", "course-file"].includes(candidate.source)
+  const fileFromCourse = candidates.find((candidate) => ["topic-module", "filename", "course-file"].includes(candidate.source)
     && downloadable(candidate));
   if (!fileFromCourse) return candidates;
 
-  // Leave one download for a course file when the module could otherwise use the entire budget.
+  // Leave one download for a course-wide result when the assignment's module would use the entire budget.
   let precedingFiles = 0;
   const slot = candidates.findIndex((candidate) => downloadable(candidate)
     && ++precedingFiles >= maxMaterialDownloads && candidate.source !== "direct");

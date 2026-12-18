@@ -110,6 +110,30 @@ test("generic instructions alone do not rank a nearby Office document", () => {
   assert.deepEqual(Array.from(links, ({ id, reason }) => [id, reason]), [["6", "Slide 3 matches “glycolysis”"]]);
 });
 
+test("lecture pages match related word forms and aliases with an exact match ranked first", () => {
+  const { rankCanvasMaterials } = loadPipeline({
+    document: {
+      createElement: () => ({ content: { querySelectorAll: () => [] } }),
+      createTreeWalker: () => ({ nextNode: () => null }),
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+  });
+  const lecture = { type: "file", id: "8", label: "Lecture.pdf", source: "topic-module", metadata: {},
+    reason: "Module file title matches the assignment topic" };
+  const sections = [{ page: 35, text: "Clustering with K Means" }, { page: 40, text: "False positive rate" }];
+  const texts = new Map([[lecture, sections]]);
+  const cluster = rankCanvasMaterials({ title: "Clusters and Kmeans", description: "" }, [lecture], texts);
+  assert.match(cluster[0].reason, /PDF page 35 matches/);
+  const alias = rankCanvasMaterials({ title: "FPR", description: "" }, [lecture], texts);
+  assert.match(alias[0].reason, /PDF page 40 matches “false positive rate”/);
+
+  const exact = { ...lecture, id: "9" };
+  texts.set(lecture, [{ page: 35, text: "Clustering" }]);
+  texts.set(exact, [{ page: 2, text: "Clusters" }]);
+  const ordered = rankCanvasMaterials({ title: "Clusters", description: "" }, [lecture, exact], texts);
+  assert.deepEqual(Array.from(ordered, ({ id }) => id), ["9", "8"]);
+});
+
 test("direct, named-module and current-module results take priority over off-module text matches", () => {
   const { rankCanvasMaterials } = loadPipeline({
     document: {

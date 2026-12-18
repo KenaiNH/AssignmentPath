@@ -3,6 +3,7 @@ const maxCanvasMaterials = 20;
 const maxOverviewHtmlLength = 250000;
 const maxModuleItemLists = 4;
 const courseFileSlots = 4;
+const maxTopicalModuleFiles = 4;
 const genericTitleWords = new Set([
   "assignment", "assignments", "chapter", "discussion", "exam", "for", "homework", "introduction",
   "module", "overview", "part", "practice", "quiz", "reading", "review", "study", "test", "the", "unit", "week",
@@ -10,6 +11,11 @@ const genericTitleWords = new Set([
 const genericSearchWords = new Set([
   "compare", "describe", "discuss", "essay", "exercise", "explain", "final", "lab", "midterm", "paper", "project",
   "provide", "report", "submit", "write",
+]);
+const genericTopicWords = new Set([
+  ...genericSearchWords, "article", "build", "canvas", "class", "course", "cybersecurity", "data", "event", "example", "file",
+  "investigate", "investigating", "learn", "lecture", "machine", "material", "model", "really", "resource", "section", "security",
+  "slide", "system", "task", "topic",
 ]);
 const rankingStopWords = new Set([
   "about", "after", "also", "and", "answer", "answers", "are", "before", "can", "docx", "each", "from", "have", "how",
@@ -122,6 +128,92 @@ function relevanceWords(text) {
     && !rankingStopWords.has(word) && !genericTitleWords.has(word));
 }
 
+const relatedWordForms = new Map([
+  ["cluster", ["clustered", "clustering"]],
+  ["classify", ["classified", "classifier", "classification", "classifies", "classifying"]],
+  ["detect", ["detected", "detecting", "detection"]],
+  ["evaluate", ["evaluated", "evaluating", "evaluation"]],
+  ["train", ["trained", "training"]],
+  ["predict", ["predicted", "predicting", "prediction"]],
+  ["monitor", ["monitored", "monitoring"]],
+  ["measure", ["measured", "measuring", "measurement"]],
+  ["join", ["joined", "joining"]],
+  ["normalize", ["normalized", "normalizing", "normalization"]],
+].flatMap(([form, variants]) => variants.map((variant) => [variant, form])));
+
+function materialWordForm(word) {
+  let singular = word;
+  if (word.length > 4 && /[^aeiou]ies$/.test(word)) singular = `${word.slice(0, -3)}y`;
+  else if (word.length > 4 && /(?:ss|sh|ch|x|z)es$/.test(word)) singular = word.slice(0, -2);
+  else if (word.length > 3 && /[a-z][^siu]s$/.test(word) && !["series", "species", "bias", "kmeans"].includes(word)) {
+    singular = word.slice(0, -1);
+  }
+  return relatedWordForms.get(singular) ?? singular;
+}
+
+const materialPhraseGroups = [
+  ["k means", "kmeans"],
+  ["machine learning", "ml"],
+  ["decision tree", "classification tree"],
+  ["classifier evaluation", "model assessment", "model evaluation"],
+  ["false positive rate", "fpr"],
+  ["false negative rate", "fnr"],
+  ["true positive rate", "tpr"],
+  ["left outer join", "left join"],
+].map(([name, ...aliases]) => ({ key: name, phrases: [name, ...aliases]
+  .map((phrase) => ({ surface: phrase, normalized: phrase.split(" ").map(materialWordForm).join(" ") })) }));
+
+function materialTerms(text) {
+  const terms = relevanceWords(text).map((surface) => ({ key: materialWordForm(surface), surface }));
+  const normalized = ` ${titleWords(text).map(materialWordForm).join(" ")} `;
+  for (const { key, phrases } of materialPhraseGroups) {
+    const match = phrases.find(({ normalized: phrase }) => normalized.includes(` ${phrase} `));
+    if (match) terms.push({ key, surface: match.surface });
+  }
+  return terms;
+}
+
+function overviewTopicWeights(overview) {
+  const weights = new Map();
+  const titleKeys = new Set();
+  for (const { key } of materialTerms(overview.title)) {
+    if (genericTopicWords.has(key)) continue;
+    titleKeys.add(key);
+    weights.set(key, 4);
+  }
+  const instructions = overview.description ? extractCanvasHtmlText(overview.description).segments[0]?.text ?? "" : "";
+  for (const { key } of materialTerms(instructions)) {
+    if (!genericTopicWords.has(key) && !titleKeys.has(key)) weights.set(key, Math.min(3, (weights.get(key) ?? 0) + 1));
+  }
+  return weights;
+}
+
+function topicalModuleFiles(modules, preferred, overview) {
+  const weights = overviewTopicWeights(overview);
+  const matches = modules.filter((entry) => !preferred.has(entry) && entry.available)
+    .flatMap(({ visibleItems }) => visibleItems.filter((item) => item.type === "File"))
+    .map((item) => {
+      const reference = canvasModuleReference(item);
+      const terms = [...new Set(materialTerms(item.title).map(({ key }) => key))].filter((term) => weights.has(term));
+      const score = terms.reduce((sum, term) => sum + weights.get(term), 0);
+      const titleMatch = terms.some((term) => weights.get(term) === 4);
+      const phraseMatch = terms.some((term) => term.includes(" ") && term !== "machine learning");
+      return { reference, score, titleMatch, phraseMatch, termCount: terms.length };
+    })
+    .filter(({ reference, score, titleMatch, phraseMatch, termCount }) => reference?.id
+      && (titleMatch || phraseMatch || (score >= 4 && termCount >= 2)));
+  const hasDirectTopic = matches.some(({ titleMatch, phraseMatch }) => titleMatch || phraseMatch);
+  const seen = new Set();
+  return matches.filter(({ titleMatch, phraseMatch }) => !hasDirectTopic || titleMatch || phraseMatch)
+    .sort((first, second) => second.score - first.score)
+    .filter(({ reference }) => {
+      if (seen.has(reference.id)) return false;
+      seen.add(reference.id);
+      return true;
+    })
+    .map(({ reference }) => ({ reference, source: "topic-module", reason: "Module file title matches the assignment topic" }));
+}
+
 function numberedTopics(text) {
   const names = { mod: "module", wk: "week", ch: "chapter" };
   return new Set(Array.from(titleWords(text).join(" ").matchAll(
@@ -150,7 +242,8 @@ function courseFileSearchTerms(overview, topics) {
       || second.length - first.length).slice(0, 2 - keywords.length));
   }
   const firstTopic = topics.values().next().value;
-  return { keywords, queries: firstTopic ? [firstTopic, firstTopic.replace(" ", ""), ...keywords] : keywords };
+  const forms = [...new Set(keywords.map(materialWordForm))];
+  return { keywords: forms, queries: firstTopic ? [firstTopic, firstTopic.replace(" ", ""), ...forms] : forms };
 }
 
 async function discoverCanvasMaterials(target, overview, signal) {
@@ -303,7 +396,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
           || (unavailable.has(id) && !visible.has(id))) continue;
         if (recent && !materialFileFormat(file["content-type"], file.filename, label)) continue;
         const names = `${label} ${file.filename ?? ""}`;
-        const words = new Set(titleWords(names));
+        const words = new Set(materialTerms(names).map(({ key }) => key));
         const numbered = [...numberedTopics(names)].some((topic) => topics.has(topic));
         const hits = keywords.filter((word) => words.has(word)).length;
         if (!recent && !numbered && !hits) continue;
@@ -389,6 +482,10 @@ async function discoverCanvasMaterials(target, overview, signal) {
     ];
     const neighboringItems = referencesIn(neighbors, "neighbor", () => "Neighboring module");
     await scanModuleMaterials(priorityItems, maxCanvasMaterials - courseFileSlots);
+    const topical = topicalModuleFiles(modules, preferred, overview);
+    const missing = topical.filter(({ reference }) => !checked.has(`file:${reference.id}`));
+    if (missing.length > maxTopicalModuleFiles) limited = true;
+    await scanModuleMaterials(missing.slice(0, maxTopicalModuleFiles));
     if (links.size < maxCanvasMaterials) await findCourseFiles(modules);
     await scanModuleMaterials([...priorityItems, ...neighboringItems]);
   } catch (error) {

@@ -137,6 +137,34 @@ test("uses assignment instructions to search Files when the title is generic", a
   assert.deepEqual(Array.from(candidates, ({ id }) => id), ["35"]);
 });
 
+test("finds a lecture with different word forms in a distant module when Files is unavailable", async () => {
+  const { calls, run } = simulateDiscovery([], (url) => {
+    if (url.pathname === `${course}/modules`) return { json: [
+      { id: 1, position: 1, name: "Lecture material", items: [
+        { type: "File", content_id: 41, title: "Introduction to Clustering and K-Means.pdf" },
+        { type: "File", content_id: 42, title: "Clustering solutions.pdf", locked_for_user: true },
+        { type: "File", content_id: 43, title: "Security Events.pdf" },
+        { type: "File", content_id: 44, title: "Incident Response.pdf" },
+      ] },
+      { id: 2, position: 2, name: "Policy", items: [] },
+      { id: 3, position: 3, name: "Assignments", items: [
+        { type: "Assignment", content_id: 50, id: 120 },
+      ] },
+    ] };
+    if (url.pathname === `${course}/files/41`) return { json: {
+      id: 41, display_name: "Introduction to Clustering and K-Means.pdf", "content-type": "application/pdf",
+    } };
+    if (url.pathname === `${course}/files`) return { status: 403 };
+    throw new Error(`Unexpected request: ${url}`);
+  }, {
+    ...overview, title: "Homework 6 – Are These Security Events Really Clusters?",
+    description: "Read the incident response scenario. In your response, summarize the incident.",
+  });
+  const { candidates } = await run();
+  assert.deepEqual(Array.from(candidates, ({ id, source }) => [id, source]), [["41", "topic-module"]]);
+  assert.equal(calls.filter((url) => url.pathname === `${course}/files`).length, 1);
+});
+
 test("recognizes a named module by its number even when the overview is in another module", async () => {
   const { calls, run } = simulateDiscovery([], (url) => {
     if (url.pathname === `${course}/modules`) return { json: [

@@ -1,7 +1,7 @@
-const canvasRankingVersion = "canvas-content-6";
+const canvasRankingVersion = "canvas-content-7";
 const minimumCanvasRelevance = 0.25;
 const materialPriority = { direct: 3, "named-module": 2, "same-module": 1 };
-const materialContext = { neighbor: 0.15, filename: 0.15, "course-file": 0.08 };
+const materialContext = { neighbor: 0.15, "topic-module": 0.18, filename: 0.15, "course-file": 0.08 };
 const lectureBoilerplate = new Set(["lecture", "lectures", "slide", "slides"]);
 const locationList = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
 
@@ -65,19 +65,23 @@ function lectureWordPairs(text) {
 
 function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new Map()) {
   const instructions = extractCanvasHtmlText(overview.description).segments[0]?.text ?? "";
-  const titleTerms = relevanceWords(overview.title).filter((term) => !lectureBoilerplate.has(term));
-  const titleSet = new Set(titleTerms);
-  const queryCounts = wordCounts([...titleTerms, ...titleTerms,
-    ...relevanceWords(instructions).filter((term) => !lectureBoilerplate.has(term))]);
+  const queryTerms = (text) => materialTerms(text).filter(({ surface }) => !lectureBoilerplate.has(surface));
+  const titleTerms = queryTerms(overview.title);
+  const instructionTerms = queryTerms(instructions);
+  const titleSet = new Set(titleTerms.map(({ key }) => key));
+  const exactQuery = new Set([...titleTerms, ...instructionTerms].map(({ surface }) => surface));
+  const queryCounts = wordCounts([...titleTerms, ...titleTerms, ...instructionTerms].map(({ key }) => key));
   const phrases = [...new Set([...lectureWordPairs(overview.title), ...lectureWordPairs(instructions)])]
-    .filter((phrase) => phrase.split(" ").every((term) => queryCounts.has(term)));
+    .filter((phrase) => phrase.split(" ").every((term) => exactQuery.has(term)));
   const queryTopics = numberedTopics(overview.title);
   const documents = candidates.map((candidate) => {
     const sections = (texts.get(candidate) ?? []).map(({ text, page, slide, ocr }) => ({
-      text, page, slide, ocr, terms: relevanceWords(text),
+      text, page, slide, ocr, terms: materialTerms(text),
     }));
-    const label = [...new Set(relevanceWords(`${candidate.label} ${candidate.metadata.filename ?? ""}`))];
-    return { candidate, sections, label, counts: wordCounts([...label, ...sections.flatMap(({ terms }) => terms)]) };
+    const filename = `${candidate.label} ${candidate.metadata.filename ?? ""}`;
+    const label = new Map(materialTerms(filename).map(({ key, surface }) => [key, surface]));
+    return { candidate, sections, label, counts: wordCounts([...label.keys(),
+      ...sections.flatMap(({ terms }) => terms.map(({ key }) => key))]) };
   });
   const frequency = new Map();
   for (const { counts } of documents) {
@@ -98,15 +102,22 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
     let best;
     const locations = [];
     for (const { text, page, slide, ocr, terms } of sections) {
-      const matches = [...new Set(terms)].filter((term) => queryCounts.has(term));
+      const matched = new Map();
+      for (const { key, surface } of terms) {
+        if (queryCounts.has(key) && (!matched.has(key) || exactQuery.has(surface))) matched.set(key, surface);
+      }
+      const matches = [...matched.keys()];
       if (!matches.length) continue;
-      matches.sort((first, second) => matchWeight(second) - matchWeight(first));
-      const overlap = matches.reduce((sum, term) => sum + matchWeight(term), 0);
+      const evidence = (term) => matchWeight(term) * (exactQuery.has(matched.get(term)) ? 1 : 0.85);
+      matches.sort((first, second) => evidence(second) - evidence(first));
+      const overlap = matches.reduce((sum, term) => sum + evidence(term), 0);
       if (page || slide) {
-        const similarity = cosineSimilarity(query, tfIdfVector(wordCounts(terms), inverseFrequency));
-        locations.push({ text, number: page ?? slide, unit: page ? "PDF page" : "Slide", matches, similarity, overlap, ocr });
+        const matchedWeight = matches.reduce((sum, term) => sum + matchWeight(term), 0);
+        const similarity = cosineSimilarity(query, tfIdfVector(wordCounts(terms.map(({ key }) => key)), inverseFrequency))
+          * overlap / matchedWeight;
+        locations.push({ text, number: page ?? slide, unit: page ? "PDF page" : "Slide", matched, matches, similarity, overlap, ocr });
       } else if (overlap > (best?.overlap ?? 0)) {
-        best = { term: matches[0], overlap };
+        best = { term: matched.get(matches[0]), overlap };
       }
     }
     const topLocations = locations.sort((first, second) => second.similarity - first.similarity
@@ -115,15 +126,16 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
     const coverage = lectureCoverage.get(candidate);
     const lecture = coverage || sections.some(({ page, slide }) => page || slide);
     const similarity = lecture
-      ? Math.max(top?.similarity ?? 0, cosineSimilarity(query, tfIdfVector(wordCounts(label), inverseFrequency)))
+      ? Math.max(top?.similarity ?? 0, cosineSimilarity(query, tfIdfVector(wordCounts(label.keys()), inverseFrequency)))
       : cosineSimilarity(query, tfIdfVector(counts, inverseFrequency));
     const score = (materialContext[candidate.source] ?? 0) + 0.35 * similarity
       + 0.15 * keywords + 0.05 * dateProximity(overview.date, candidate.metadata.date);
-    const labelMatch = label.find((term) => titleSet.has(term))
-      ?? (candidate.source === "filename" ? label.find((term) => queryCounts.has(term)) : undefined);
+    const labelMatch = [...label.keys()].find((term) => titleSet.has(term))
+      ?? (candidate.source === "filename" ? [...label.keys()].find((term) => queryCounts.has(term)) : undefined);
     let { type, id, label: materialLabel, reason } = candidate;
     if (top) {
-      const commonTerm = top.matches.find((term) => topLocations.every(({ matches }) => matches.includes(term)));
+      const commonKey = top.matches.find((term) => topLocations.every(({ matched }) => matched.has(term)));
+      const commonTerm = top.matched.get(commonKey);
       const pairs = phrases.length ? topLocations.map(({ text }) => lectureWordPairs(text)) : [];
       const phrase = phrases.find((value) => pairs.every((words) => words.has(value)));
       const numbers = formatLectureLocations(topLocations.map(({ number }) => number));
@@ -138,14 +150,15 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
       const match = `${source} matches “${best.term}”`;
       reason = priority ? `${reason} · ${match}` : match;
     } else if (!direct && labelMatch) {
-      const match = `Title matches “${labelMatch}”`;
+      const match = `Title matches “${label.get(labelMatch)}”`;
       reason = priority ? `${reason} · ${match}` : match;
     } else if (direct && best) {
       reason = `Linked in the overview · text matches “${best.term}”`;
     }
     const detail = lectureCoverageReason(coverage);
     if (detail) reason += ` · ${detail}`;
-    const relevant = priority || (score >= minimumCanvasRelevance && (candidate.source !== "course-file" || best || top));
+    const relevant = priority || candidate.source === "topic-module"
+      || (score >= minimumCanvasRelevance && (candidate.source !== "course-file" || best || top));
     return { relevant, priority, direct, index, score, link: { type, id, label: materialLabel, reason } };
   }).filter(({ relevant }) => relevant)
     .sort((first, second) => second.priority - first.priority
