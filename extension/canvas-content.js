@@ -115,10 +115,10 @@ async function openOrDiscoverMaterials(request, target, overview, action) {
       renderCanvasResults(request, status, request.result ?? result);
       return;
     }
-    const { texts, limited, interrupted } = await extractCanvasMaterials(target, candidates, claim.token, signal);
+    const { texts, lectureCoverage, limited, interrupted } = await extractCanvasMaterials(target, candidates, claim.token, signal);
     const ranked = {
       ...result,
-      links: rankCanvasMaterials(overview, candidates, texts),
+      links: rankCanvasMaterials(overview, candidates, texts, lectureCoverage),
       scannedAt: Date.now(),
       coverage: limited ? "limited" : result.coverage,
       rankingVersion: canvasRankingVersion,

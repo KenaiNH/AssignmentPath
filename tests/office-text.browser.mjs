@@ -16,6 +16,28 @@ function slide(text) {
     + `<a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`;
 }
 
+export async function imageOfficeFixture(image) {
+  return officeZipFixture([
+    { name: "ppt/presentation.xml", content: `<p:presentation xmlns:p="${presentationNs}" xmlns:r="${relationshipBase}">`
+      + '<p:sldIdLst><p:sldId r:id="first"/><p:sldId r:id="second"/><p:sldId r:id="hidden"/></p:sldIdLst></p:presentation>' },
+    { name: "ppt/_rels/presentation.xml.rels", content: relationships(
+      ["first", "slide", "slides/slide1.xml"], ["second", "slide", "slides/slide2.xml"], ["hidden", "slide", "slides/slide3.xml"],
+    ) },
+    { name: "ppt/slides/slide1.xml", content: slide("Selectable introduction") },
+    { name: "ppt/slides/slide2.xml", content: `<p:sld xmlns:p="${presentationNs}" xmlns:a="${drawingNs}" xmlns:r="${relationshipBase}">`
+      + '<p:cSld><p:spTree><p:pic><p:blipFill><a:blip r:embed="picture"/><a:srcRect/></p:blipFill></p:pic>'
+      + '<p:pic><p:blipFill><a:blip r:embed="external"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>' },
+    { name: "ppt/slides/_rels/slide2.xml.rels", content: relationships(
+      ["picture", "image", "../media/demo.png"], ["external", "image", "https://office-package.invalid/inert-test.png", "External"],
+      ["notes", "notesSlide", "../notesSlides/notesSlide2.xml"],
+    ) },
+    { name: "ppt/notesSlides/notesSlide2.xml", content: `<p:notes xmlns:p="${presentationNs}" xmlns:a="${drawingNs}"><p:cSld>`
+      + '<p:sp><p:ph type="body"/><a:p><a:r><a:t>Speaker notes kept</a:t></a:r></a:p></p:sp></p:cSld></p:notes>' },
+    { name: "ppt/slides/slide3.xml", content: slide("Hidden slide").replace("<p:sld ", '<p:sld show="0" ') },
+    { name: "ppt/media/demo.png", content: image },
+  ]);
+}
+
 export async function testOfficeExtraction() {
   const settings = { slideLimit: 24, textLimit: 1000 };
   const word = await officeZipFixture([
@@ -53,6 +75,26 @@ export async function testOfficeExtraction() {
   const capped = await extractLocalOfficeDocument(deck, "pptx", { slideLimit: 1, textLimit: 5 });
   if (!capped.truncated || capped.segments[0].text !== "First") throw new Error("Office slide or text cap was exceeded.");
 
+  const longDeck = await officeZipFixture([
+    { name: "ppt/presentation.xml", content: `<p:presentation xmlns:p="${presentationNs}" xmlns:r="${relationshipBase}">`
+      + `<p:sldIdLst>${Array.from({ length: 40 }, (_, index) => `<p:sldId r:id="s${index + 1}"/>`).join("")}`
+      + "</p:sldIdLst></p:presentation>" },
+    { name: "ppt/_rels/presentation.xml.rels", content: relationships(
+      ...Array.from({ length: 40 }, (_, index) => [`s${index + 1}`, "slide", `slides/slide${index + 1}.xml`]),
+    ) },
+    ...Array.from({ length: 40 }, (_, index) => ({
+      name: `ppt/slides/slide${index + 1}.xml`,
+      content: index === 0 ? slide("A long introduction ".repeat(150)) : index === 1 ? slide("")
+        : index === 2 ? slide("Hidden content").replace("<p:sld ", '<p:sld show="0" ')
+          : slide(index === 34 ? "Database joins" : "Background"),
+    })),
+  ]);
+  const long = await extractLocalOfficeDocument(longDeck, "pptx", { slideLimit: 60, textLimit: 2000 });
+  if (long.coverage.total !== 40 || long.coverage.noText.join() !== "2" || long.coverage.hidden !== 1
+    || long.segments.length !== 38 || long.segments[0]?.text.length > 2000
+    || long.segments.find(({ slide }) => slide === 35)?.text !== "Database joins") {
+    throw new Error("PowerPoint extraction did not preserve late slide matches and coverage.");
+  }
   const unsafe = await officeZipFixture([{ name: "word/document.xml", content: '<!DOCTYPE doc SYSTEM "/inert-test"><doc/>' }]);
   try {
     await extractLocalOfficeDocument(unsafe, "docx", settings);
@@ -60,4 +102,5 @@ export async function testOfficeExtraction() {
   } catch (error) {
     if (!error.message.includes("cannot contain a document type")) throw error;
   }
+  return long;
 }

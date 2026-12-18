@@ -11,6 +11,9 @@
     "128": "assets/icons/logo-mini-128.png"
   },
   "permissions": ["webNavigation", "webRequest", "offscreen"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
   "host_permissions": ["https://inst-fs-iad-prod.inscloudgate.net/*", "https://cdn.inst-fs-iad-prod.inscloudgate.net/*"],
   "background": {
     "service_worker": "canvas-navigation.js"

@@ -50,15 +50,24 @@ function canvasMaterialDownloadUrl(target, candidate) {
 }
 
 function canvasFileFormat(candidate) {
-  const mediaType = typeof candidate.metadata.contentType === "string"
-    ? candidate.metadata.contentType.split(";", 1)[0].trim().toLowerCase() : "";
-  const mimeFormat = Object.keys(materialFileMimeTypes).find((format) => materialFileMimeTypes[format] === mediaType);
-  if (mimeFormat) return mimeFormat;
-  for (const name of [candidate.metadata.filename, candidate.label]) {
-    const extension = typeof name === "string" ? /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() : undefined;
-    if (Object.hasOwn(materialFileMimeTypes, extension)) return extension;
-  }
-  return undefined;
+  return materialFileFormat(candidate.metadata.contentType, candidate.metadata.filename, candidate.label);
+}
+
+function materialExtractionOrder(target, candidates) {
+  const downloadable = (candidate) => candidate.type === "file" && canvasFileFormat(candidate)
+    && !(Number(candidate.metadata.size) > maxMaterialDownloadBytes) && canvasMaterialDownloadUrl(target, candidate);
+  const fileFromCourse = candidates.find((candidate) => ["filename", "course-file"].includes(candidate.source)
+    && downloadable(candidate));
+  if (!fileFromCourse) return candidates;
+
+  // Leave one download for a course file when the module could otherwise use the entire budget.
+  let precedingFiles = 0;
+  const slot = candidates.findIndex((candidate) => downloadable(candidate)
+    && ++precedingFiles >= maxMaterialDownloads && candidate.source !== "direct");
+  if (slot < 0 || slot >= candidates.indexOf(fileFromCourse)) return candidates;
+  const ordered = candidates.filter((candidate) => candidate !== fileFromCourse);
+  ordered.splice(slot, 0, fileFromCourse);
+  return ordered;
 }
 
 async function readCanvasMaterialFile(target, candidate, format, signal) {
@@ -115,6 +124,7 @@ async function requireCanvasScanUser(target, signal) {
 async function extractCanvasMaterials(target, candidates, scanToken, signal) {
   const deadline = Date.now() + extractionBudgetMs;
   const texts = new Map();
+  const lectureCoverage = new Map();
   let limited = false;
   let interrupted = false;
   let rateLimited = false;
@@ -156,7 +166,7 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
     return text;
   }
 
-  for (const candidate of candidates) {
+  for (const candidate of materialExtractionOrder(target, candidates)) {
     signal.throwIfAborted();
     const page = candidate.type === "page" && typeof candidate.metadata.body === "string";
     const format = page ? "page" : candidate.type === "file" ? canvasFileFormat(candidate) : undefined;
@@ -191,9 +201,18 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
         extraction = await downloadMaterial(candidate, format);
       }
       signal.throwIfAborted();
-      if (!extraction || extraction.truncated || (!page && !extraction.segments.length)) limited = true;
-      if (extraction) texts.set(candidate, extraction.segments);
-      if (token && extraction) {
+      if (!extraction || extraction.truncated || extraction.coverage?.noText.length
+        || extraction.coverage?.ocrLimited || extraction.coverage?.ocrRetry
+        || (!page && !extraction.segments.length)) limited = true;
+      if (extraction) {
+        texts.set(candidate, extraction.segments);
+        if (extraction.coverage) lectureCoverage.set(candidate, {
+          ...extraction.coverage,
+          inspected: extraction.segments.length + extraction.coverage.noText.length + extraction.coverage.hidden,
+          unit: format === "pdf" ? "PDF page" : "slide",
+        });
+      }
+      if (token && extraction && !extraction.coverage?.timedOut && !extraction.coverage?.ocrRetry) {
         await messageResultsCache(target, "material-commit", { scanToken, source, token, extraction });
         indexed = true;
       }
@@ -210,5 +229,5 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
       }
     }
   }
-  return { texts, limited, interrupted };
+  return { texts, lectureCoverage, limited, interrupted };
 }

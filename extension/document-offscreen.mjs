@@ -10,9 +10,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (bytes.length > maxMaterialDownloadBytes) throw new Error("Document exceeds the extraction size limit.");
     if (message.format === "pdf") {
       const { extractLocalPdf } = await import("./pdf-text.mjs");
-      return extractLocalPdf(bytes, { pageLimit: maxPdfPages, textLimit: maxMaterialText });
+      return extractLocalPdf(bytes, { pageLimit: maxLectureLocations, textLimit: maxLectureLocationText, ocr: true });
     }
-    return extractLocalOfficeDocument(bytes, message.format, { slideLimit: maxPowerPointSlides, textLimit: maxMaterialText });
+    return extractLocalOfficeDocument(bytes, message.format, {
+      slideLimit: maxLectureLocations,
+      textLimit: message.format === "pptx" ? maxLectureLocationText : maxMaterialText,
+      ocr: true,
+    });
   }).then((result) => respond({ ok: true, result }), () => respond({ ok: false }));
   return true;
 });

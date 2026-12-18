@@ -23,7 +23,7 @@ export async function officeZipFixture(entries) {
   let position = 0;
   for (const entry of entries) {
     const { name, content, compressed = false, declaredSize } = entry;
-    const text = encoder.encode(content);
+    const text = content instanceof Uint8Array ? content : encoder.encode(content);
     const filename = encoder.encode(name);
     const method = compressed ? 8 : 0;
     const payload = compressed ? new Uint8Array(await new Response(new Blob([text]).stream()

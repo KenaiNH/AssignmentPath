@@ -10,6 +10,7 @@ const otherAccount = { ...testAssignment, userId: "2" };
 const otherCourse = { ...testAssignment, courseId: "22" };
 const otherOrigin = { ...testAssignment, origin: "https://other.instructure.com" };
 const legacyTarget = { ...testAssignment, targetId: "51" };
+const secondAssignment = { ...testAssignment, targetId: "52" };
 const original = {
   links: [
     { type: "file", id: "84", label: "Lecture slides", reason: "Same module" },
@@ -21,9 +22,11 @@ const original = {
 };
 const empty = { ...original, links: [] };
 const source = { type: "file", id: "84", format: "pdf", version: "file-1" };
-const indexedPdf = { segments: [{ page: 2, text: "Photosynthesis" }], truncated: false };
+const indexedPdf = { segments: [{ page: 35, text: "Photosynthesis" }, { page: 58, text: "Database joins" }], truncated: true,
+  coverage: { total: 70, noText: [3], hidden: 0, timedOut: false } };
 const officeSource = { type: "file", id: "85", format: "pptx", version: "file-1" };
-const indexedSlides = { segments: [{ slide: 3, text: "Speaker notes" }], truncated: false };
+const indexedSlides = { segments: [{ slide: 35, text: "Speaker notes", ocr: true }], truncated: true,
+  coverage: { total: 40, noText: [], hidden: 0, timedOut: false, ocrLimited: true } };
 
 function assertResults(condition, message) {
   if (!condition) throw new Error(message);
@@ -67,6 +70,17 @@ async function testResultsCache(phase) {
     const otherMaterial = await beginMaterialExtraction(testQuiz, overlapping.token, source);
     assertResults(material.token && otherMaterial.busy, "Overlapping targets must share one material extraction.");
     await commitMaterialExtraction(testAssignment, scan.token, source, material.token, indexedPdf);
+    const secondScan = await beginCanvasResults(secondAssignment, false);
+    const sharedLecture = await beginMaterialExtraction(secondAssignment, secondScan.token, source);
+    assertResults(!sharedLecture.token && sharedLecture.extracted?.coverage.total === 70,
+      "An unchanged lecture must reuse the index across assignments.");
+    const files = [{ type: "file", id: source.id, label: "Module 3 Lecture.pdf", source: "same-module",
+      reason: "Same module", metadata: {} }];
+    const firstLinks = rankCanvasMaterials({ title: "Photosynthesis" }, files, new Map([[files[0], indexedPdf.segments]]));
+    const secondLinks = rankCanvasMaterials({ title: "Database joins" }, files, new Map([[files[0], sharedLecture.extracted.segments]]));
+    assertResults(firstLinks[0].reason.includes("PDF page 35") && secondLinks[0].reason.includes("PDF page 58"),
+      "Assignments sharing a lecture must show their own ranked sections.");
+    await commitCanvasResults(secondAssignment, secondScan.token, { ...original, links: secondLinks });
     const slideClaim = await beginMaterialExtraction(testAssignment, scan.token, officeSource);
     await commitMaterialExtraction(testAssignment, scan.token, officeSource, slideClaim.token, indexedSlides);
     await releaseCanvasResults(testAssignment, scan.token);
@@ -91,10 +105,12 @@ async function testResultsCache(phase) {
 
   const quizScan = await beginCanvasResults(testQuiz, true);
   const reused = await beginMaterialExtraction(testQuiz, quizScan.token, source);
-  assertResults(reused.extracted?.segments[0].text === "Photosynthesis", "Identical indexed text must survive restart across targets.");
+  assertResults(reused.extracted?.segments[0].text === "Photosynthesis" && reused.extracted.segments[0].page === 35
+    && reused.extracted.coverage.noText.join() === "3", "Location and coverage must survive restart across targets.");
   const sharedSlides = await beginMaterialExtraction(testQuiz, quizScan.token, officeSource);
-  assertResults(sharedSlides.extracted?.segments[0].slide === 3
-    && sharedSlides.extracted.segments[0].text === "Speaker notes", "Indexed PowerPoint text must preserve the slide across targets.");
+  assertResults(sharedSlides.extracted?.segments[0].slide === 35
+    && sharedSlides.extracted.segments[0].text === "Speaker notes" && sharedSlides.extracted.segments[0].ocr
+    && sharedSlides.extracted.coverage.ocrLimited, "Indexed PowerPoint OCR must preserve its attribution across targets.");
   const changed = { ...source, version: "file-2" };
   const changedClaim = await beginMaterialExtraction(testQuiz, quizScan.token, changed);
   assertResults(changedClaim.token, "A changed file version must request fresh extraction.");

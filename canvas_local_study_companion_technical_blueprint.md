@@ -51,7 +51,7 @@ Cache a Canvas navigation target for each recommendation, such as a verified cou
 ## 4. Discovery and local extraction
 
 1. Normalize the assignment name, student-visible description or overview instructions, and dates when available. Read explicit Canvas file, Page and module references, resolve relative URLs, and verify their course and type. For duplicate references, keep the strongest source attribution.
-2. Prioritize directly linked files and pages, then accessible materials in the target's module or neighboring modules. If there is no containing module, use direct links and a bounded, title-filtered course file listing. Syllabus or announcement discovery can be added if the pilot shows meaningful gaps. Keep a deterministic ordering when a budget limits coverage.
+2. Prioritize directly linked files and pages, then accessible materials in the module named in the overview title and in the module containing the overview. Search course Files alongside module discovery, and consider neighboring modules. When few filenames match, sample recent supported documents for text matches. Keep a deterministic ordering when a budget limits coverage.
 3. Set pilot defaults for request count, download and archive expansion size, document count, and extraction time. Start with a small batch such as 20 candidate documents per activation and tune the limits using a representative course. Skip locked items and distinguish a limited search or extraction failure from a completed search with weak matches. Use metadata-only matches for oversized, unsupported, or image-only files when the materials are still accessible.
 
 | Format | Extraction |

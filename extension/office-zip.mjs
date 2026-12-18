@@ -54,13 +54,13 @@ export function openOfficeZip(bytes, signal) {
 
   let expandedBytes = 0;
   return {
-    async read(name) {
-      signal.throwIfAborted();
+    async read(name, readSignal = signal) {
+      readSignal.throwIfAborted();
       const entry = entries.get(name);
       if (!entry) return null;
       const { flags, method, checksum, compressedSize, size, offset } = entry;
       if (size > maxOfficePartBytes || expandedBytes + size > maxOfficeExpandedBytes) {
-        throw new OfficeZipLimitError("Office archive exceeds its XML expansion limit.");
+        throw new OfficeZipLimitError("Office archive exceeds its expansion limit.");
       }
       if ((flags & 0x2041) || ![0, 8].includes(method) || offset + 30 > directory
         || u32(offset) !== localHeaderSignature || u16(offset + 6) !== flags || u16(offset + 8) !== method) {
@@ -73,7 +73,7 @@ export function openOfficeZip(bytes, signal) {
       }
       expandedBytes += size;
       const compressed = bytes.subarray(body, body + compressedSize);
-      const content = method === 0 ? compressed : await inflateOfficePart(compressed, size, signal);
+      const content = method === 0 ? compressed : await inflateOfficePart(compressed, size, readSignal);
       if (content.length !== size || crc32(content) !== checksum) throw new Error("Invalid Office archive entry checksum or size.");
       return content;
     },

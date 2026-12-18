@@ -43,25 +43,45 @@ function commitMaterialExtraction(target, scanToken, source, token, extraction) 
       throw new Error("This scan no longer owns the material record.");
     }
     const locator = source.format === "pdf" ? "page" : source.format === "pptx" ? "slide" : null;
-    const segmentLimit = source.format === "pdf" ? maxPdfPages : source.format === "pptx" ? maxPowerPointSlides : 1;
+    const segmentLimit = locator ? maxLectureLocations : 1;
     if (!Array.isArray(extraction?.segments) || extraction.segments.length > segmentLimit
       || typeof extraction.truncated !== "boolean") throw new Error("Invalid extracted material.");
 
+    let coverage;
+    if (locator) {
+      const { total, noText, hidden, timedOut, ocrLimited, ocrRetry } = extraction.coverage ?? {};
+      if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(noText) || !Number.isInteger(hidden)
+        || hidden < 0 || (locator === "page" && hidden !== 0) || timedOut !== false
+        || (ocrLimited != null && typeof ocrLimited !== "boolean") || ocrRetry) {
+        throw new Error("Invalid lecture coverage.");
+      }
+      const inspected = extraction.segments.length + noText.length + hidden;
+      if (inspected > Math.min(total, maxLectureLocations) || (inspected < total && !extraction.truncated)) {
+        throw new Error("Invalid lecture coverage.");
+      }
+      const locations = [...noText, ...extraction.segments.map((segment) => segment?.[locator])];
+      if (new Set(locations).size !== locations.length
+        || locations.some((number) => !Number.isSafeInteger(number) || number < 1 || number > total)) {
+        throw new Error("Invalid lecture location.");
+      }
+      coverage = { total, noText, hidden, timedOut, ...(ocrLimited && { ocrLimited }) };
+    }
+
     let textLength = 0;
     const segments = extraction.segments.map((segment) => {
-      const { text } = segment;
-      const number = locator ? segment[locator] : undefined;
-      if (typeof text !== "string" || (locator && !(Number.isInteger(number) && number > 0 && number <= segmentLimit))) {
+      const { text, ocr } = segment;
+      if (typeof text !== "string" || (locator && (!text.trim() || text.length > maxLectureLocationText))) {
         throw new Error("Invalid extracted content segment.");
       }
+      if (ocr != null && (typeof ocr !== "boolean" || !locator)) throw new Error("Invalid OCR marker.");
       textLength += text.length;
-      return locator ? { text, [locator]: number } : { text };
+      return locator ? { text, [locator]: segment[locator], ...(ocr && { ocr }) } : { text };
     });
-    if (textLength > maxMaterialText) throw new Error("Extracted content exceeds the material index size limit.");
+    if (!locator && textLength > maxMaterialText) throw new Error("Extracted content exceeds the material index size limit.");
 
     delete saved.claim;
     index.put({ ...saved, version: source.version, extractor: materialExtractorVersions[source.format],
-      extracted: { segments, truncated: extraction.truncated } });
+      extracted: { segments, truncated: extraction.truncated, ...(coverage && { coverage }) } });
   });
 }
 

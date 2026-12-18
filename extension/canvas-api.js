@@ -94,6 +94,7 @@ async function verifyCanvasOverview(href, signal) {
       title: typeof title === "string" ? title : "",
       description: typeof overview.description === "string" ? overview.description : "",
       assignmentId: route.resource === "assignments" ? route.targetId : canvasId(overview.assignment_id),
+      moduleItemId: canvasId(url.searchParams.get("module_item_id")),
       date: overview.due_at ?? overview.unlock_at ?? overview.created_at,
     },
   };

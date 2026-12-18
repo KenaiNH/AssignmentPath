@@ -2,9 +2,21 @@ const canvasDiscoveryTimeoutMs = 45000;
 const maxCanvasMaterials = 20;
 const maxOverviewHtmlLength = 250000;
 const maxModuleItemLists = 4;
+const courseFileSlots = 4;
 const genericTitleWords = new Set([
   "assignment", "assignments", "chapter", "discussion", "exam", "for", "homework", "introduction",
   "module", "overview", "part", "practice", "quiz", "reading", "review", "study", "test", "the", "unit", "week",
+]);
+const genericSearchWords = new Set([
+  "compare", "describe", "discuss", "essay", "exercise", "explain", "final", "lab", "midterm", "paper", "project",
+  "provide", "report", "submit", "write",
+]);
+const rankingStopWords = new Set([
+  "about", "after", "also", "and", "answer", "answers", "are", "before", "can", "docx", "each", "from", "have", "how",
+  "include", "included", "includes", "instructions", "into", "key", "keys", "may", "more", "multiple", "must", "not", "notes", "one",
+  "only", "out", "pdf", "please", "pptx", "should", "solution", "solutions",
+  "than", "that", "their", "then", "there", "these", "they", "this", "through", "use", "used", "was", "were",
+  "what", "when", "where", "which", "who", "will", "with", "would", "you", "your",
 ]);
 
 function waitForCanvas(ms, signal) {
@@ -105,12 +117,40 @@ function titleWords(title) {
   return title.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 
-function titleSearchTerms(title) {
-  const words = titleWords(title);
-  const numberedUnit = /\b(week|chapter|module|unit)\s+(\d+)\b/.exec(words.join(" "))?.[0];
-  const topics = [...new Set(words.filter((word) => word.length >= 3 && /\p{L}/u.test(word)
-    && !genericTitleWords.has(word)))].sort((first, second) => second.length - first.length);
-  return [...(numberedUnit ? [numberedUnit] : []), ...topics].slice(0, 2);
+function relevanceWords(text) {
+  return titleWords(text).filter((word) => word.length >= 3 && word.length <= 40 && /\p{L}/u.test(word)
+    && !rankingStopWords.has(word) && !genericTitleWords.has(word));
+}
+
+function numberedTopics(text) {
+  const names = { mod: "module", wk: "week", ch: "chapter" };
+  return new Set(Array.from(titleWords(text).join(" ").matchAll(
+    /\b(module|mod|week|wk|chapter|ch|unit)\s*0*(\d{1,4})\b/g,
+  ), ([, kind, number]) => `${names[kind] ?? kind} ${Number(number)}`));
+}
+
+function namedCanvasModule(name, topics) {
+  const numbered = numberedTopics(name);
+  if (numbered.size) return [...numbered].some((topic) => topics.has(topic));
+  const leadingNumber = typeof name === "string" && /^\s*(\d{1,4})\s*[:.)–—-]/.exec(name);
+  return Boolean(leadingNumber && topics.has(`module ${Number(leadingNumber[1])}`));
+}
+
+function courseFileSearchTerms(overview, topics) {
+  const usefulKeyword = (word) => !genericSearchWords.has(word) && !/^(?:mod(?:ule)?|wk|week|ch(?:apter)?|unit)\d*$/.test(word);
+  const words = relevanceWords(overview.title).filter(usefulKeyword);
+  const keywords = [...new Set(words)].sort((first, second) => second.length - first.length).slice(0, 2);
+  if (keywords.length < 2 && overview.description) {
+    const instructions = extractCanvasHtmlText(overview.description).segments[0]?.text ?? "";
+    const counts = new Map();
+    for (const word of relevanceWords(instructions)) {
+      if (usefulKeyword(word) && !keywords.includes(word)) counts.set(word, (counts.get(word) ?? 0) + 1);
+    }
+    keywords.push(...[...counts.keys()].sort((first, second) => counts.get(second) - counts.get(first)
+      || second.length - first.length).slice(0, 2 - keywords.length));
+  }
+  const firstTopic = topics.values().next().value;
+  return { keywords, queries: firstTopic ? [firstTopic, firstTopic.replace(" ", ""), ...keywords] : keywords };
 }
 
 async function discoverCanvasMaterials(target, overview, signal) {
@@ -118,6 +158,9 @@ async function discoverCanvasMaterials(target, overview, signal) {
   const now = Date.now();
   const links = new Map();
   const checked = new Set();
+  const topics = numberedTopics(overview.title);
+  const isOverviewItem = (item) => (item?.type === "Assignment" && overview.assignmentId && canvasId(item.content_id) === overview.assignmentId)
+    || (item?.type === "Quiz" && target.targetType === "quiz" && canvasId(item.content_id) === target.targetId);
   let limited = (overview.description?.length ?? 0) > maxOverviewHtmlLength;
   let retriedThrottle = false;
 
@@ -138,17 +181,16 @@ async function discoverCanvasMaterials(target, overview, signal) {
     }
   }
 
-  async function list(path) {
+  async function list(path, maxPages = 2) {
     let endpoint = new URL(path, target.origin);
     const records = [];
     const visited = new Set();
-    // Each list is limited to two pages. The number of lists is bounded by the caller.
-    while (endpoint && visited.size < 2 && !visited.has(endpoint.href)) {
+    while (endpoint && visited.size < maxPages && !visited.has(endpoint.href)) {
       visited.add(endpoint.href);
       const response = await read(endpoint);
       if (!response) {
         limited = true;
-        return records;
+        return records.length ? records : null;
       }
       if (!Array.isArray(response.data)) throw new Error("Unexpected Canvas list response.");
       records.push(...response.data);
@@ -184,7 +226,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
     const path = materialPath(reference, target.courseId);
     if (!path) return;
     const key = `${reference.type}:${reference.id}`;
-    if (checked.has(key)) return;
+    if (checked.has(key) || links.has(key)) return;
     if (checked.size >= maxCanvasMaterials) {
       limited = true;
       return;
@@ -200,27 +242,113 @@ async function discoverCanvasMaterials(target, overview, signal) {
   }
 
   async function loadModules() {
-    const modules = await list(`${courseApi}/modules?include[]=items&include[]=content_details&per_page=25`);
-    let itemLists = 0;
-    const loaded = [];
-    for (const module of modules.filter(Boolean).sort((first, second) => first.position - second.position)) {
-      const moduleId = canvasId(module?.id);
-      let items = [];
-      if (moduleId && canvasResourceAvailable(module, now)) {
-        if (Array.isArray(module.items) && !(Number(module.items_count) > module.items.length)) {
-          items = module.items;
-        } else if (module.items_count !== 0 && module.items_count !== "0") {
-          if (itemLists < maxModuleItemLists) {
-            itemLists += 1;
-            items = await list(`${courseApi}/modules/${moduleId}/items?include[]=content_details&per_page=50`);
-          } else {
-            limited = true;
-          }
+    const records = await list(`${courseApi}/modules?include[]=items&include[]=content_details&per_page=25`) ?? [];
+    const modules = records.filter((module) => canvasId(module?.id)).sort((first, second) => first.position - second.position)
+      .map((module) => {
+        const items = Array.isArray(module.items) ? module.items : [];
+        const available = canvasResourceAvailable(module, now);
+        const named = namedCanvasModule(module.name, topics);
+        return { module, items, available, named, current: items.some(isOverviewItem) };
+      });
+    const needsItems = ({ module, items, available }) => available
+      && (module.items_count == null ? !Array.isArray(module.items) : Number(module.items_count) > items.length);
+    const pending = modules.filter(needsItems);
+
+    if (pending.length > maxModuleItemLists && !modules.some(({ current, items }) => current
+      && (!overview.moduleItemId || items.some((item) => isOverviewItem(item) && canvasId(item.id) === overview.moduleItemId)))) {
+      const assetType = target.targetType === "quiz" ? "Quiz" : "Assignment";
+      const query = new URLSearchParams({ asset_type: assetType, asset_id: target.targetId });
+      const sequence = (await read(`${courseApi}/module_item_sequence?${query}`))?.data;
+      if (Array.isArray(sequence?.items)) {
+        for (const { current } of sequence.items.filter(Boolean)) {
+          const entry = modules.find(({ module }) => canvasId(module.id) === canvasId(current?.module_id));
+          if (entry && (isOverviewItem(current) || (current.type === assetType && current.content_id == null))) entry.current = true;
         }
       }
-      loaded.push({ items, visibleItems: visibleCanvasModuleItems(module, items, now) });
     }
-    return loaded;
+
+    // Load known matches first when Canvas leaves large modules out of the inline response.
+    const priority = ({ named, current }) => 2 * Number(named) + Number(Boolean(current));
+    pending.sort((first, second) => priority(second) - priority(first));
+    if (pending.length > maxModuleItemLists) limited = true;
+    for (const entry of pending.slice(0, maxModuleItemLists)) {
+      const { module } = entry;
+      entry.items = await list(`${courseApi}/modules/${canvasId(module.id)}/items?include[]=content_details&per_page=50`) ?? entry.items;
+      entry.current ||= entry.items.some(isOverviewItem);
+    }
+    return modules.map((entry) => ({
+      ...entry, visibleItems: entry.available ? visibleCanvasModuleItems(entry.module, entry.items, now) : [],
+    }));
+  }
+
+  async function findCourseFiles(modules) {
+    const unavailable = new Set();
+    const visible = new Set();
+    for (const { items, visibleItems } of modules) {
+      for (const item of items) {
+        if (item?.type === "File") unavailable.add(canvasId(item.content_id));
+      }
+      for (const item of visibleItems) {
+        if (item.type === "File") visible.add(canvasId(item.content_id));
+      }
+    }
+    const matches = new Map();
+    const { keywords, queries } = courseFileSearchTerms(overview, topics);
+    function collect(files, recent) {
+      for (const file of files) {
+        if (!canvasResourceAvailable(file, now)) continue;
+        const id = canvasId(file.id);
+        const label = file.display_name ?? file.filename;
+        if (!id || typeof label !== "string" || !label.trim() || matches.has(id) || checked.has(`file:${id}`)
+          || (unavailable.has(id) && !visible.has(id))) continue;
+        if (recent && !materialFileFormat(file["content-type"], file.filename, label)) continue;
+        const names = `${label} ${file.filename ?? ""}`;
+        const words = new Set(titleWords(names));
+        const numbered = [...numberedTopics(names)].some((topic) => topics.has(topic));
+        const hits = keywords.filter((word) => words.has(word)).length;
+        if (!recent && !numbered && !hits) continue;
+        const weight = (numbered ? 3 : 0) + hits;
+        matches.set(id, { id, label, file, weight });
+      }
+    }
+    let filesAvailable = true;
+    for (const term of queries) {
+      const query = new URLSearchParams({ search_term: term, per_page: "25", sort: "name" });
+      const files = await list(`${courseApi}/files?${query}`);
+      if (!files) {
+        filesAvailable = false;
+        break;
+      }
+      collect(files, false);
+    }
+    if (filesAvailable && matches.size < courseFileSlots) {
+      const query = new URLSearchParams({ per_page: "15", sort: "updated_at", order: "desc" });
+      for (const type of Object.values(materialFileMimeTypes)) query.append("content_types[]", type);
+      const recent = await list(`${courseApi}/files?${query}`, 1);
+      if (recent) collect(recent, true);
+    }
+    const ordered = [...matches.values()].sort((first, second) => second.weight - first.weight);
+    let recentCount = 0;
+    for (const { id, label, file, weight } of ordered) {
+      if (!weight && recentCount++ >= courseFileSlots) {
+        limited = true;
+        break;
+      }
+      addMaterial({ type: "file", id, label }, weight ? "Filename matches the overview" : "Recent course file",
+        weight ? "filename" : "course-file", file);
+    }
+  }
+
+  async function scanModuleMaterials(items, budget = maxCanvasMaterials) {
+    for (const { reference, reason, source } of items) {
+      const key = `${reference.type}:${reference.id}`;
+      if (checked.has(key) || links.has(key)) continue;
+      if (links.size >= budget) {
+        if (budget === maxCanvasMaterials) limited = true;
+        return;
+      }
+      await verifyMaterial(reference, reason, source);
+    }
   }
 
   let incomplete = false;
@@ -238,42 +366,31 @@ async function discoverCanvasMaterials(target, overview, signal) {
       }
     }
 
-    const containing = new Set();
-    modules.forEach(({ items }, index) => {
-      if (items.some((item) => (item?.type === "Assignment" && overview.assignmentId && canvasId(item.content_id) === overview.assignmentId)
-        || (item?.type === "Quiz" && target.targetType === "quiz" && canvasId(item.content_id) === target.targetId))) {
-        containing.add(index);
+    const active = modules.find(({ available, items }) => available && overview.moduleItemId
+      && items.some((item) => isOverviewItem(item) && canvasId(item.id) === overview.moduleItemId));
+    const current = active ? [active] : modules.filter((entry) => entry.current && entry.available);
+    const named = modules.filter((entry) => entry.named && entry.available);
+    const preferred = new Set([...named, ...current]);
+    const neighbors = new Set();
+    for (const entry of preferred) {
+      const index = modules.indexOf(entry);
+      for (const neighbor of [modules[index - 1], modules[index + 1]]) {
+        if (neighbor?.available && !preferred.has(neighbor)) neighbors.add(neighbor);
       }
+    }
+    const referencesIn = (entries, source, reasonFor) => [...entries].flatMap((entry) => {
+      const reason = reasonFor(entry);
+      return entry.visibleItems.map((item) => canvasModuleReference(item)).filter(Boolean)
+        .map((reference) => ({ reference, reason, source }));
     });
-    const neighboring = new Set();
-    for (const index of containing) {
-      for (const item of modules[index].visibleItems) await verifyMaterial(canvasModuleReference(item), "Same module as this overview", "same-module");
-      for (const neighbor of [index - 1, index + 1]) {
-        if (modules[neighbor] && !containing.has(neighbor)) neighboring.add(neighbor);
-      }
-    }
-    for (const index of neighboring) {
-      for (const item of modules[index].visibleItems) await verifyMaterial(canvasModuleReference(item), "Neighboring module", "neighbor");
-    }
-
-    if (containing.size === 0) {
-      const matches = new Map();
-      for (const term of titleSearchTerms(overview.title)) {
-        const query = new URLSearchParams({ search_term: term, per_page: "30", sort: "name" });
-        for (const file of await list(`${courseApi}/files?${query}`)) {
-          if (!canvasResourceAvailable(file, now)) continue;
-          const id = canvasId(file.id);
-          const label = file.display_name ?? file.filename;
-          if (!id || !titleWords(label).join(" ").includes(term) || checked.has(`file:${id}`)) continue;
-          const match = matches.get(id) ?? { id, label, terms: 0, file };
-          match.terms += 1;
-          matches.set(id, match);
-        }
-      }
-      for (const { id, label, file } of [...matches.values()].sort((first, second) => second.terms - first.terms)) {
-        addMaterial({ type: "file", id, label }, "Filename matches the overview title", "filename", file);
-      }
-    }
+    const priorityItems = [
+      ...referencesIn(named, "named-module", ({ module }) => `Module named in the overview · ${module.name.trim().slice(0, 100)}`),
+      ...referencesIn(current, "same-module", () => "Same module as this overview"),
+    ];
+    const neighboringItems = referencesIn(neighbors, "neighbor", () => "Neighboring module");
+    await scanModuleMaterials(priorityItems, maxCanvasMaterials - courseFileSlots);
+    if (links.size < maxCanvasMaterials) await findCourseFiles(modules);
+    await scanModuleMaterials([...priorityItems, ...neighboringItems]);
   } catch (error) {
     if (signal.aborted || error instanceof CanvasVerificationError || !links.size) throw error;
     incomplete = true;
@@ -283,10 +400,12 @@ async function discoverCanvasMaterials(target, overview, signal) {
     incomplete,
     candidates: [...links.values()],
     result: {
-      links: [...links.values()].map(({ type, id, label, reason }) => ({ type, id, label, reason })),
+      // A recent file needs a text match before it can appear in results.
+      links: [...links.values()].filter(({ source }) => source !== "course-file")
+        .map(({ type, id, label, reason }) => ({ type, id, label, reason })),
       scannedAt: Date.now(),
       coverage: limited || incomplete ? "limited" : "complete",
-      rankingVersion: "canvas-discovery-1",
+      rankingVersion: "canvas-discovery-2",
     },
   };
 }

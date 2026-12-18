@@ -11,7 +11,7 @@ const target = { origin: "https://example.instructure.com", userId: "1", courseI
 const signal = new AbortController().signal;
 
 function loadPipeline(extra = {}) {
-  return runInNewContext(`${scripts}\n({ canvasMaterialDownloadUrl, readCanvasMaterialFile, rankCanvasMaterials, extractCanvasMaterials, maxMaterialDownloadBytes });`, {
+  return runInNewContext(`${scripts}\n({ canvasMaterialDownloadUrl, readCanvasMaterialFile, rankCanvasMaterials, extractCanvasMaterials, materialExtractionOrder, maxMaterialDownloadBytes });`, {
     URL, crypto, TextEncoder, TextDecoder, AbortController, btoa, setTimeout, clearTimeout, ...extra,
   });
 }
@@ -59,7 +59,35 @@ test("ranked Office documents explain text matches with slide numbers when avail
   const results = rankCanvasMaterials({ title: "Glycolysis", description: "" }, [word, deck], new Map([
     [word, [{ text: "Glycolysis" }]], [deck, [{ slide: 3, text: "Glycolysis" }]],
   ]));
-  assert.deepEqual(Array.from(results, ({ reason }) => reason), ["Document text matches “glycolysis”", "Slide 3 matches “glycolysis”"]);
+  assert.deepEqual(Array.from(results, ({ reason }) => reason), ["Slide 3 matches “glycolysis”", "Document text matches “glycolysis”"]);
+});
+
+test("ranks long lectures by their strongest location and groups three adjacent matches", () => {
+  const { rankCanvasMaterials } = loadPipeline({
+    document: {
+      createElement: () => ({ content: { querySelectorAll: () => [] } }),
+      createTreeWalker: () => ({ nextNode: () => null }),
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+  });
+  const lecture = { type: "file", id: "7", label: "Module 3 Lecture.pptx", source: "same-module", metadata: {}, reason: "Same module" };
+  const weaker = { ...lecture, id: "8", label: "Other lecture.pptx" };
+  const sections = Array.from({ length: 40 }, (_, i) => ({
+    slide: i + 1,
+    text: i >= 34 && i <= 36 ? "Database joins" : "Astronomy observations telescope orbit spectra",
+  }));
+  const texts = new Map([
+    [lecture, sections], [weaker, [{ slide: 4, text: "Joins and international economics" }]],
+  ]);
+  const coverage = new Map([[lecture, {
+    total: 65, inspected: 42, noText: [41, 42], timedOut: false, unit: "slide",
+  }]]);
+  const results = rankCanvasMaterials({ title: "Database joins", description: "" }, [weaker, lecture], texts, coverage);
+  assert.equal(results[0].id, "7");
+  assert.match(results[0].reason, /Slides 35–37 match “database joins”/);
+  assert.match(results[0].reason, /Checked 42 of 65 slides\. No extractable text on slides 41–42/);
+  const other = rankCanvasMaterials({ title: "Astronomy telescope", description: "" }, [lecture], texts);
+  assert.match(other[0].reason, /Slides 1–3 match/);
 });
 
 test("generic instructions alone do not rank a nearby Office document", () => {
@@ -80,6 +108,41 @@ test("generic instructions alone do not rank a nearby Office document", () => {
     [deck, [{ slide: 3, text: "Glycolysis" }]],
   ]));
   assert.deepEqual(Array.from(links, ({ id, reason }) => [id, reason]), [["6", "Slide 3 matches “glycolysis”"]]);
+});
+
+test("direct, named-module and current-module results take priority over off-module text matches", () => {
+  const { rankCanvasMaterials } = loadPipeline({
+    document: {
+      createElement: () => ({ content: { querySelectorAll: () => [] } }),
+      createTreeWalker: () => ({ nextNode: () => null }),
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+  });
+  const file = (id, source, label, reason) => ({ type: "file", id, source, label, reason, metadata: {} });
+  const named = file("1", "named-module", "Examples.docx", "In Module 3, named in the overview title");
+  const current = file("2", "same-module", "Lecture.pdf", "Same module as this overview");
+  const loose = file("3", "filename", "Glycolysis.pdf", "Filename matches the overview");
+  const recent = file("4", "course-file", "redo.pdf", "Recent course file");
+  const unrelated = file("5", "course-file", "unknown.pdf", "Recent course file");
+  const direct = file("6", "direct", "Reference.pdf", "Linked in the overview");
+  const result = rankCanvasMaterials({ title: "Module 3: Glycolysis", description: "" }, [
+    loose, unrelated, recent, current, named, direct,
+  ], new Map([
+    [loose, [{ page: 1, text: "Glycolysis" }]], [recent, [{ page: 2, text: "Glycolysis" }]],
+    [unrelated, [{ page: 1, text: "Database administration" }]],
+  ]));
+  assert.deepEqual(Array.from(result, ({ id }) => id), ["6", "1", "2", "3", "4"]);
+  assert.match(result.at(-1).reason, /PDF page 2 matches/);
+});
+
+test("a course file can be extracted when modules fill the download budget", () => {
+  const { materialExtractionOrder } = loadPipeline();
+  const moduleFiles = Array.from({ length: 5 }, (_, index) => ({
+    type: "file", id: String(index + 1), label: `Lecture ${index + 1}.pdf`, source: "same-module", metadata: {},
+  }));
+  const courseFile = { type: "file", id: "10", label: "reading-final.pdf", source: "course-file", metadata: {} };
+  const ordered = materialExtractionOrder(target, [...moduleFiles, courseFile]);
+  assert.deepEqual(Array.from(ordered, ({ id }) => id), ["1", "2", "3", "10", "4", "5"]);
 });
 
 test("PDF reads accept only bounded, same-origin downloads for the requested file", async () => {
@@ -165,4 +228,33 @@ test("PowerPoint extraction uses the same verified download and commits text wit
   assert.equal(calls[1].details.format, "pptx");
   assert.equal(calls[2].details.source.format, "pptx");
   assert.equal(calls[2].details.extraction, extracted);
+});
+
+test("a lecture that reaches the parsing time limit ranks recovered pages and releases its index claim", async () => {
+  const calls = [];
+  const extraction = { segments: [{ page: 1, text: "Database joins" }], truncated: true,
+    coverage: { total: 40, noText: [2], hidden: 0, timedOut: true } };
+  const { extractCanvasMaterials } = loadPipeline({
+    async fetch(url) {
+      if (url.pathname === "/api/v1/users/self/profile") return {
+        url: url.href, ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify({ id: target.userId }),
+      };
+      return { url: url.href, ok: true, status: 200, headers: new Headers({ "content-type": "application/pdf" }),
+        body: new Blob(["%PDF-1.4"]).stream() };
+    },
+    async messageResultsCache(_target, action) {
+      calls.push(action);
+      if (action === "material-open") return { token: "lecture-claim" };
+      if (action === "extract-document") return extraction;
+    },
+  });
+  const candidate = { type: "file", id: "11", label: "Lecture.pdf", metadata: {
+    updatedAt: "2026-11-01T00:00:00Z", size: 64,
+  } };
+  const result = await extractCanvasMaterials(target, [candidate], "scan", signal);
+  assert.equal(result.limited, true);
+  assert.equal(result.texts.get(candidate), extraction.segments);
+  assert.equal(result.lectureCoverage.get(candidate).inspected, 2);
+  assert.deepEqual(calls, ["material-open", "extract-document", "material-release"]);
 });
