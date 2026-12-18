@@ -46,7 +46,7 @@ test("stores stable resource identifiers and strips extra data from material rec
   assert.equal(materialPath({ type: "file", id: "https://download.example/file" }, target.courseId), null);
 });
 
-function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, extract, sendClick, search = "" }) {
+function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, extract, sendClick, rank, search = "" }) {
   const content = readFileSync(join(__dirname, "..", "extension", "canvas-content.js"), "utf8");
   const path = "/courses/21/assignments/50";
   const calls = [];
@@ -73,7 +73,7 @@ function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, ex
     setPanel: (request) => { currentPanel = request; },
     stopped: () => canvasListeners.signal.aborted,
   });`, {
-    URL, AbortController, setTimeout, clearTimeout,
+    URL, AbortController, setTimeout, clearTimeout, performance,
     location: { href: `${target.origin}${path}${search}`, origin: target.origin },
     document: { addEventListener: (name, listener) => events.set(name, listener) },
     HTMLAnchorElement: TestAnchor,
@@ -83,11 +83,14 @@ function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, ex
     canvasAccessMessage: "Access error",
     CanvasVerificationError: class extends Error {},
     canvasDiscoveryTimeoutMs: 25000,
-    verifyCanvasOverview: async () => ({ target: verifyTarget(), overview: { path } }),
+    maxSemanticSections: 96,
+    maxSemanticText: 1500,
+    verifyCanvasOverview: async () => ({ target: verifyTarget(), overview: { path, title: "Course topic" } }),
+    extractCanvasHtmlText: () => ({ segments: [] }),
     discoverCanvasMaterials: discover,
     requireCanvasScanUser: async (scope) => assert.equal(userId, scope.userId),
     extractCanvasMaterials: extract ?? (async () => ({ texts: new Map(), limited: false })),
-    rankCanvasMaterials: (_overview, candidates) => candidates,
+    rankCanvasMaterials: rank ?? ((_overview, candidates) => candidates),
     canvasRankingVersion: "canvas-content-1",
     chrome: { runtime },
   });
@@ -198,6 +201,42 @@ test("discovers and saves stable course links on a miss before rendering them", 
   assert.equal(rendered.state, "results");
   assert.equal(rendered.details.links[0].href, `${target.origin}/courses/21/files/42`);
   assert.equal(rendered.details.scannedAt >= completed.scannedAt, true);
+});
+
+test("a paired comparison uses the same extracted text and saves the current ranking", async () => {
+  const baseline = [{ type: "file", id: "42", label: "Current lecture", reason: "Same module" }];
+  const hybrid = [{ type: "file", id: "43", label: "Related lecture", reason: "Related page" }];
+  const section = { page: 2, text: "Related course material" };
+  const texts = new Map([[baseline[0], [section]]]);
+  const flow = mockCanvasResultsFlow({
+    verifyTarget: () => target,
+    userId: target.userId,
+    discover: async () => ({ result: { coverage: "complete" }, candidates: baseline }),
+    extract: async () => ({ texts }),
+    rank: (_overview, _candidates, extracted, _coverage, scores) => {
+      assert.equal(extracted, texts);
+      if (!scores) return baseline;
+      assert.equal(scores.get(section), 0.65);
+      return hybrid;
+    },
+    sendMessage: (message) => {
+      if (message.action === "refresh") return { ok: true, result: { token: "scan-3" } };
+      if (message.action === "score-semantic") {
+        assert.deepEqual(Array.from(message.sections), [section.text]);
+        return { ok: true, result: { scores: [0.65] } };
+      }
+      assert.equal(message.action, "commit");
+      assert.equal(message.result.links, baseline);
+      return { ok: true, result: message.result };
+    },
+  });
+  await flow.run("compare");
+  assert.deepEqual(flow.calls.map(({ action }) => action), ["refresh", "score-semantic", "commit"]);
+  const { links, comparison } = flow.renders.at(-1).details;
+  assert.equal(links[0].label, "Related lecture");
+  assert.equal(comparison.baseline[0].label, "Current lecture");
+  assert.equal(comparison.hybrid[0].label, "Related lecture");
+  assert.ok(comparison.hybridMs >= comparison.baselineMs);
 });
 
 test("displays usable partial links without saving an interrupted scan", async () => {

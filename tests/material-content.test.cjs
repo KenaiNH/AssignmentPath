@@ -11,7 +11,7 @@ const target = { origin: "https://example.instructure.com", userId: "1", courseI
 const signal = new AbortController().signal;
 
 function loadPipeline(extra = {}) {
-  return runInNewContext(`${scripts}\n({ canvasMaterialDownloadUrl, readCanvasMaterialFile, rankCanvasMaterials, extractCanvasMaterials, materialExtractionOrder, maxMaterialDownloadBytes });`, {
+  return runInNewContext(`${scripts}\n({ canvasMaterialDownloadUrl, readCanvasMaterialFile, rankCanvasMaterials, pilotRankScore, extractCanvasMaterials, materialExtractionOrder, maxMaterialDownloadBytes });`, {
     URL, crypto, TextEncoder, TextDecoder, AbortController, btoa, setTimeout, clearTimeout, ...extra,
   });
 }
@@ -44,6 +44,30 @@ test("ranked PDFs and Pages use their extracted text while direct links always s
   assert.match(result[1].reason, /PDF page 2 matches/);
   assert.match(result[2].reason, /Page text matches/);
   assert.equal(result[3].reason, "Same module");
+});
+
+test("the 70/30 pilot adds a semantic-only match and preserves explicit links", () => {
+  const { rankCanvasMaterials, pilotRankScore } = loadPipeline({
+    document: {
+      createElement: () => ({ content: { querySelectorAll: () => [] } }),
+      createTreeWalker: () => ({ nextNode: () => null }),
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+  });
+  assert.ok(Math.abs(pilotRankScore(0.8, 0.2, true) - 0.62) < 1e-10);
+  assert.equal(pilotRankScore(0.8, 0.2, false), 0.8);
+  const direct = { type: "file", id: "5", source: "direct", label: "Handout.pdf", reason: "Linked in the overview", metadata: {} };
+  const related = { ...direct, id: "6", source: "course-file", label: "Lecture.pdf", reason: "Course file" };
+  const unrelated = { ...related, id: "7" };
+  const slide = { page: 31, text: "Overfitting harms generalization." };
+  const other = { page: 5, text: "Database indexes speed retrieval." };
+  const overview = { title: "Why training accuracy can exceed performance on unfamiliar examples", description: "" };
+  const candidates = [unrelated, related, direct];
+  const texts = new Map([[related, [slide]], [unrelated, [other]]]);
+  assert.deepEqual(Array.from(rankCanvasMaterials(overview, candidates, texts), ({ id }) => id), ["5"]);
+  const hybrid = rankCanvasMaterials(overview, candidates, texts, new Map(), new Map([[slide, 0.65], [other, 0.15]]));
+  assert.deepEqual(Array.from(hybrid, ({ id }) => id), ["5", "6"]);
+  assert.equal(hybrid[1].reason, "PDF page 31 covers related content");
 });
 
 test("ranked Office documents explain text matches with slide numbers when available", () => {
@@ -202,6 +226,35 @@ test("PDF reads accept only bounded, same-origin downloads for the requested fil
   assert.equal(requests, 2);
 });
 
+test("a redirected download resolves through the current Canvas site's file API", async () => {
+  const site = { ...target, origin: "https://another.instructure.com" };
+  const signedUrl = "https://inst-fs-iad-prod.inscloudgate.net/files/12345678-aaaa-bbbb-cccc-123456789abc/guide.pdf?token=fixture";
+  const requests = [];
+  const extracted = { segments: [{ page: 7, text: "Chart design" }], truncated: false };
+  const { extractCanvasMaterials } = loadPipeline({
+    async fetch(url, options) {
+      assert.equal(url.origin, site.origin);
+      assert.equal(options.credentials, "same-origin");
+      requests.push(url.pathname);
+      if (url.pathname.endsWith("/download")) return { type: "opaqueredirect" };
+      const data = url.pathname.endsWith("/public_url") ? { public_url: signedUrl } : { id: site.userId };
+      return { url: url.href, ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify(data) };
+    },
+    async messageResultsCache(current, action, details) {
+      assert.equal(current, site);
+      assert.equal(action, "extract-hosted-document");
+      assert.equal(details.url, signedUrl);
+      return { extracted };
+    },
+  });
+  const candidate = { type: "file", id: "11", label: "Guide.pdf", metadata: {} };
+  const { texts, limited } = await extractCanvasMaterials(site, [candidate], "scan-test", signal);
+  assert.equal(texts.get(candidate), extracted.segments);
+  assert.equal(limited, false);
+  assert.deepEqual(requests, ["/courses/21/files/11/download", "/api/v1/files/11/public_url", "/api/v1/users/self/profile"]);
+});
+
 test("an unchanged indexed PDF reuses its text without a download or parser call", async () => {
   const calls = [];
   const indexed = { segments: [{ page: 3, text: "Cellular respiration" }], truncated: false };
@@ -222,9 +275,10 @@ test("an unchanged indexed PDF reuses its text without a download or parser call
   assert.equal(calls[0].details.source.format, "pdf");
 });
 
-test("PowerPoint extraction uses the same verified download and commits text with slide attribution", async () => {
+test("a PowerPoint over five MiB reaches the parser and commits text with slide attribution", async () => {
   const calls = [];
-  const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+  const bytes = new Uint8Array(6 * 1024 * 1024);
+  bytes.set([0x50, 0x4b, 0x03, 0x04]);
   const extracted = { segments: [{ slide: 3, text: "Cellular respiration" }], truncated: false };
   const { extractCanvasMaterials } = loadPipeline({
     async fetch(url, options) {
@@ -250,6 +304,7 @@ test("PowerPoint extraction uses the same verified download and commits text wit
   assert.equal(texts.get(candidate), extracted.segments);
   assert.deepEqual(calls.map(({ action }) => action), ["material-open", "extract-document", "material-commit"]);
   assert.equal(calls[1].details.format, "pptx");
+  assert.equal(Buffer.from(calls[1].details.data, "base64").length, bytes.length);
   assert.equal(calls[2].details.source.format, "pptx");
   assert.equal(calls[2].details.extraction, extracted);
 });

@@ -40,7 +40,7 @@ function handleCanvasRuntimeError(error) {
   return !canvasRuntimeAvailable();
 }
 
-function renderCanvasResults(request, status, result = request.result) {
+function renderCanvasResults(request, status, result = request.comparison?.result ?? request.result) {
   const { panel, target } = request;
   const materials = Array.isArray(result?.links) ? result.links : [];
   const links = [];
@@ -65,6 +65,8 @@ function renderCanvasResults(request, status, result = request.result) {
     scannedAt: Number.isSafeInteger(scannedAt) && scannedAt > 0 && scannedAt <= 8640000000000000 ? scannedAt : undefined,
     canRefresh: true,
     canClear: Boolean(request.result),
+    canCompare: true,
+    comparison: request.comparison?.report,
     refreshLabel: errorMessage ? "Retry materials scan" : "Refresh materials",
   });
 }
@@ -84,12 +86,59 @@ async function messageResultsCache(target, action, details = {}) {
   return response.result;
 }
 
-async function openOrDiscoverMaterials(request, target, overview, action) {
+function selectSemanticSections(texts) {
+  const groups = [...texts.values()].map((sections) => sections.filter(({ text }) => text.trim())).filter(({ length }) => length);
+  let remaining = maxSemanticSections;
+  const selected = groups.flatMap((sections, index) => {
+    const count = Math.min(sections.length, Math.floor(remaining / (groups.length - index)));
+    remaining -= count;
+    return Array.from({ length: count }, (_, slot) => sections[count === 1
+      ? Math.floor(sections.length / 2) : Math.round(slot * (sections.length - 1) / (count - 1))]);
+  });
+  return { selected, total: groups.reduce((count, { length }) => count + length, 0) };
+}
+
+async function compareCanvasRankings(request, target, overview, claim, ranked, candidates, texts, lectureCoverage, scanStarted) {
   const { signal } = request.controller;
-  let claim = await messageResultsCache(target, action);
+  const { selected, total } = selectSemanticSections(texts);
+  const instructions = extractCanvasHtmlText(overview.description).segments[0]?.text ?? "";
+  const query = `${overview.title}\n${instructions}`.slice(0, maxSemanticText).trim();
+  if (!query || !selected.length) return "A model comparison needs extractable course text.";
+
+  const baselineMs = performance.now() - scanStarted;
+  let comparison;
+  try {
+    comparison = await messageResultsCache(target, "score-semantic", {
+      scanToken: claim.token, query, sections: selected.map(({ text }) => text.slice(0, maxSemanticText)),
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return "The local model did not finish. Showing the current search.";
+  }
+  signal.throwIfAborted();
+  if (comparison?.timedOut) return "The local model reached its time limit. Showing the current search.";
+  const semantic = new Map(selected.map((section, index) => [section, comparison.scores[index]]));
+  const hybridLinks = rankCanvasMaterials(overview, candidates, texts, lectureCoverage, semantic);
+  const hybridMs = performance.now() - scanStarted;
+  await requireCanvasScanUser(target, signal);
+  signal.throwIfAborted();
+  request.comparison = {
+    result: { ...ranked, links: hybridLinks },
+    report: {
+      baseline: ranked.links.slice(0, 3), hybrid: hybridLinks.slice(0, 3),
+      baselineMs, hybridMs, selected: selected.length, total,
+    },
+  };
+  return undefined;
+}
+
+async function openOrDiscoverMaterials(request, target, overview, action, scanStarted) {
+  const { signal } = request.controller;
+  const comparing = action === "compare";
+  let claim = await messageResultsCache(target, comparing ? "refresh" : action);
   while (claim.busy && !claim.result) {
     await waitForCanvas(750, signal);
-    claim = await messageResultsCache(target, "open");
+    claim = await messageResultsCache(target, comparing ? "refresh" : "open");
   }
   request.result = claim.result;
   if (!claim.token) {
@@ -133,9 +182,12 @@ async function openOrDiscoverMaterials(request, target, overview, action) {
       renderCanvasResults(request, status, request.result ?? ranked);
       return;
     }
+    const comparisonStatus = comparing
+      ? await compareCanvasRankings(request, target, overview, claim, ranked, candidates, texts, lectureCoverage, scanStarted)
+      : undefined;
     request.result = await messageResultsCache(target, "commit", { token: claim.token, result: ranked });
     committed = true;
-    if (isCurrentCanvasPanel(request)) renderCanvasResults(request);
+    if (isCurrentCanvasPanel(request)) renderCanvasResults(request, comparisonStatus);
   } finally {
     if (!committed) await messageResultsCache(target, "release", { token: claim.token }).catch(() => {});
   }
@@ -144,6 +196,7 @@ async function openOrDiscoverMaterials(request, target, overview, action) {
 async function runCanvasResults(request, action) {
   if (!request || !isCurrentCanvasPanel(request) || request.busy || !canvasRuntimeAvailable()) return;
   request.busy = true;
+  const scanStarted = action === "compare" ? performance.now() : undefined;
   request.controller = new AbortController();
   let timeout = setTimeout(() => request.controller.abort(), canvasVerificationTimeoutMs);
   let verified = false;
@@ -161,7 +214,10 @@ async function runCanvasResults(request, action) {
     request.target = target;
     verified = true;
 
-    if (action !== "check") request.partial = undefined;
+    if (action !== "check") {
+      request.partial = undefined;
+      request.comparison = undefined;
+    }
     if (action === "clear") {
       await messageResultsCache(target, "clear");
       if (!isCurrentCanvasPanel(request)) return;
@@ -171,7 +227,7 @@ async function runCanvasResults(request, action) {
       renderCanvasResults(request, request.partial?.status, request.partial?.result);
     } else {
       timeout = setTimeout(() => request.controller.abort(), canvasDiscoveryTimeoutMs);
-      await openOrDiscoverMaterials(request, target, overview, action);
+      await openOrDiscoverMaterials(request, target, overview, action, scanStarted);
     }
   } catch (error) {
     if (!isCurrentCanvasPanel(request)) return;
@@ -183,6 +239,7 @@ async function runCanvasResults(request, action) {
     } else {
       request.result = undefined;
       request.partial = undefined;
+      request.comparison = undefined;
       const status = error instanceof CanvasVerificationError ? error.message : canvasAccessMessage;
       request.panel.render("error", { status });
     }
@@ -229,7 +286,7 @@ async function mountCanvasPanel(request) {
   request.host = host;
   request.panel = panel;
   content.after(host);
-  for (const [button, action] of [[panel.refresh, "refresh"], [panel.clear, "clear"]]) {
+  for (const [button, action] of [[panel.refresh, "refresh"], [panel.clear, "clear"], [panel.compare, "compare"]]) {
     button.addEventListener("click", (event) => {
       if (!event.isTrusted) return;
       panel.heading.focus({ preventScroll: true });

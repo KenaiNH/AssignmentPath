@@ -126,10 +126,22 @@ h1, h2, p, ul {
   margin-inline: auto;
 }
 
-.canvas-background {
-  display: block;
-  width: 100%;
-  height: auto;
+.preview-assignment {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-height: clamp(320px, 48vw, 927px);
+  padding: clamp(24px, 5vw, 80px) max(24px, 5%) 24px;
+  background: var(--row);
+}
+
+.preview-assignment p {
+  max-width: 54ch;
+  line-height: 1.5;
+}
+
+.preview-course {
+  color: var(--muted);
 }
 
 .canvas-preview .panel-root {
@@ -176,6 +188,29 @@ h1, h2, p, ul {
   color: var(--muted);
   font-size: 14px;
   line-height: 20px;
+}
+
+.ranking-comparison {
+  color: var(--heading);
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.ranking-comparison summary {
+  cursor: pointer;
+}
+
+.ranking-comparison h3 {
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+
+.ranking-comparison p, .ranking-comparison ol {
+  margin: 4px 0;
+}
+
+.ranking-comparison ol {
+  padding-inline-start: 21px;
 }
 
 .spinner {

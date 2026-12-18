@@ -8,7 +8,7 @@ chrome.webRequest.onHeadersReceived.addListener((details) => {
   if (!listeners) return;
   const location = details.responseHeaders?.find(({ name }) => name.toLowerCase() === "location")?.value;
   for (const resolve of listeners) resolve(location);
-}, { urls: [ `${utkCanvasFileOrigin}/files/*` ] }, ["responseHeaders"]);
+}, { urls: [ `${canvasFileServiceOrigin}/files/*` ] }, ["responseHeaders"]);
 
 async function fetchHostedCanvasFile(endpoint) {
   let resolve;
@@ -28,7 +28,7 @@ async function fetchHostedCanvasFile(endpoint) {
     let timeout;
     try {
       const redirected = await Promise.race([location, new Promise((done) => { timeout = setTimeout(done, 750); })]);
-      const delivery = utkCanvasDeliveryUrl(endpoint, redirected);
+      const delivery = canvasFileDeliveryUrl(endpoint, redirected);
       if (!delivery) return null;
       return { response: await fetch(delivery, { ...options, redirect: "error" }), endpoint: delivery };
     } finally {
@@ -62,7 +62,7 @@ async function prepareDocumentParser() {
 
 async function parseCanvasDocument(format, data) {
   if (!Object.hasOwn(materialFileMimeTypes, format) || typeof data !== "string" || !data
-    || data.length > Math.ceil(maxMaterialDownloadBytes / 3) * 4) {
+    || data.length > Math.ceil(materialDownloadLimit(format) / 3) * 4) {
     throw new Error("Invalid document extraction input.");
   }
   await prepareDocumentParser();
@@ -72,7 +72,7 @@ async function parseCanvasDocument(format, data) {
 }
 
 async function parseHostedCanvasDocument(origin, format, value) {
-  const endpoint = utkCanvasFileUrl(origin, value);
+  const endpoint = canvasHostedFileUrl(origin, value);
   if (!endpoint || !Object.hasOwn(materialFileMimeTypes, format)) return {};
   const download = await fetchHostedCanvasFile(endpoint);
   if (!download) return {};
@@ -83,4 +83,18 @@ async function parseHostedCanvasDocument(origin, format, value) {
   }
   const bytes = await readMaterialFileBytes(response, download.endpoint, format);
   return bytes ? { extracted: await parseCanvasDocument(format, encodeCanvasMaterial(bytes)) } : {};
+}
+
+async function scoreCanvasSemantic(target, query, sections) {
+  if (!validSemanticInput(query, sections)) throw new Error("Invalid semantic comparison input.");
+  await prepareDocumentParser();
+  const scope = JSON.stringify([target.origin, target.userId, target.courseId]);
+  const response = await chrome.runtime.sendMessage({ type: "score-local-semantic", scope, query, sections });
+  if (response?.timedOut) return { timedOut: true };
+  const scores = response?.scores;
+  if (!response?.ok || !Array.isArray(scores) || scores.length !== sections.length
+    || scores.some((score) => !Number.isFinite(score) || score < 0 || score > 1)) {
+    throw new Error("Could not score materials with the local model.");
+  }
+  return { scores };
 }

@@ -16,8 +16,17 @@ function createMaterialsPanel(resourceUrl) {
       <p class="panel-message" hidden></p>
       <ul class="material-links" hidden></ul>
       <p class="panel-message scan-date" hidden>Scanned <time></time></p>
+      <details class="ranking-comparison" hidden>
+        <summary>Compare the top three results</summary>
+        <p class="comparison-timing"></p>
+        <h3>Current search</h3>
+        <ol class="baseline-ranking"></ol>
+        <h3>70/30 local model</h3>
+        <ol class="hybrid-ranking"></ol>
+      </details>
       <div class="panel-actions" hidden>
         <button class="control refresh-materials" type="button">Refresh materials</button>
+        <button class="control compare-materials" type="button" hidden>Compare local model</button>
         <button class="control clear-course-results" type="button">Clear saved course results</button>
       </div>
     </section>
@@ -43,7 +52,12 @@ function createMaterialsPanel(resourceUrl) {
   const time = scanDate.querySelector("time");
   const actions = element.querySelector(".panel-actions");
   const refresh = actions.querySelector(".refresh-materials");
+  const compare = actions.querySelector(".compare-materials");
   const clear = actions.querySelector(".clear-course-results");
+  const comparisonDetails = panel.querySelector(".ranking-comparison");
+  const comparisonTiming = comparisonDetails.querySelector(".comparison-timing");
+  const baselineRanking = comparisonDetails.querySelector(".baseline-ranking");
+  const hybridRanking = comparisonDetails.querySelector(".hybrid-ranking");
 
   function setIcon(icon) {
     const theme = element.dataset.theme ?? "light";
@@ -55,8 +69,17 @@ function createMaterialsPanel(resourceUrl) {
     for (const icon of panel.querySelectorAll("[data-icon]")) setIcon(icon);
   }
 
+  function comparisonItems(list, links) {
+    list.replaceChildren(...(links.length ? links.map(({ label, reason }) => {
+      const item = document.createElement("li");
+      item.textContent = reason ? `${label} · ${reason}` : label;
+      return item;
+    }) : [Object.assign(document.createElement("li"), { textContent: "No related materials" })]));
+  }
+
   function render(state, {
-    links = [], status = "", scannedAt, canRefresh = false, canClear = false, refreshLabel = "Refresh materials",
+    links = [], status = "", scannedAt, canRefresh = false, canClear = false, canCompare = false,
+    comparison, refreshLabel = "Refresh materials",
   } = {}) {
     const loading = state === "loading";
     panel.hidden = state === "idle";
@@ -86,13 +109,22 @@ function createMaterialsPanel(resourceUrl) {
       time.dateTime = date.toISOString();
       time.textContent = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
     }
-    actions.hidden = !canRefresh && !canClear;
+    comparisonDetails.hidden = !comparison;
+    if (comparison) {
+      const { baseline, hybrid, baselineMs, hybridMs, selected, total } = comparison;
+      const seconds = (ms) => (ms / 1000).toFixed(2);
+      comparisonTiming.textContent = `Current search ${seconds(baselineMs)} s. Local model ${seconds(hybridMs)} s. Scored ${selected} of ${total} text sections.`;
+      comparisonItems(baselineRanking, baseline);
+      comparisonItems(hybridRanking, hybrid);
+    }
+    actions.hidden = !canRefresh && !canClear && !canCompare;
     refresh.hidden = !canRefresh;
     refresh.textContent = refreshLabel;
     clear.hidden = !canClear;
+    compare.hidden = !canCompare;
     announcement.textContent = loading ? loadingStatus.textContent.trim()
       : status || (links.length ? `${links.length} related materials found.` : "");
   }
 
-  return { element, heading, refresh, clear, render, setTheme };
+  return { element, heading, refresh, clear, compare, render, setTheme };
 }

@@ -1,5 +1,6 @@
 const canvasRankingVersion = "canvas-content-7";
 const minimumCanvasRelevance = 0.25;
+const minimumSemanticEvidence = 0.48;
 const materialPriority = { direct: 3, "named-module": 2, "same-module": 1 };
 const materialContext = { neighbor: 0.15, "topic-module": 0.18, filename: 0.15, "course-file": 0.08 };
 const lectureBoilerplate = new Set(["lecture", "lectures", "slide", "slides"]);
@@ -63,7 +64,11 @@ function lectureWordPairs(text) {
   return new Set(words.slice(1).map((word, index) => `${words[index]} ${word}`));
 }
 
-function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new Map()) {
+function pilotRankScore(baseline, semantic, enabled) {
+  return enabled ? 0.7 * baseline + 0.3 * semantic : baseline;
+}
+
+function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new Map(), semanticScores) {
   const instructions = extractCanvasHtmlText(overview.description).segments[0]?.text ?? "";
   const queryTerms = (text) => materialTerms(text).filter(({ surface }) => !lectureBoilerplate.has(surface));
   const titleTerms = queryTerms(overview.title);
@@ -75,8 +80,8 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
     .filter((phrase) => phrase.split(" ").every((term) => exactQuery.has(term)));
   const queryTopics = numberedTopics(overview.title);
   const documents = candidates.map((candidate) => {
-    const sections = (texts.get(candidate) ?? []).map(({ text, page, slide, ocr }) => ({
-      text, page, slide, ocr, terms: materialTerms(text),
+    const sections = (texts.get(candidate) ?? []).map((segment) => ({
+      ...segment, terms: materialTerms(segment.text), semantic: semanticScores?.get(segment) ?? 0,
     }));
     const filename = `${candidate.label} ${candidate.metadata.filename ?? ""}`;
     const label = new Map(materialTerms(filename).map(({ key, surface }) => [key, surface]));
@@ -100,21 +105,26 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
     const keywords = Math.max(numberedMatch ? 1 : 0, titleSet.size ? titleMatches.length / titleSet.size : 0);
 
     let best;
+    let bestSemantic = 0;
+    let strongestLectureMatch = 0;
     const locations = [];
-    for (const { text, page, slide, ocr, terms } of sections) {
+    for (const { text, page, slide, ocr, terms, semantic } of sections) {
+      bestSemantic = Math.max(bestSemantic, semantic);
       const matched = new Map();
       for (const { key, surface } of terms) {
         if (queryCounts.has(key) && (!matched.has(key) || exactQuery.has(surface))) matched.set(key, surface);
       }
       const matches = [...matched.keys()];
-      if (!matches.length) continue;
+      if (!matches.length && semantic < minimumSemanticEvidence) continue;
       const evidence = (term) => matchWeight(term) * (exactQuery.has(matched.get(term)) ? 1 : 0.85);
       matches.sort((first, second) => evidence(second) - evidence(first));
       const overlap = matches.reduce((sum, term) => sum + evidence(term), 0);
       if (page || slide) {
         const matchedWeight = matches.reduce((sum, term) => sum + matchWeight(term), 0);
-        const similarity = cosineSimilarity(query, tfIdfVector(wordCounts(terms.map(({ key }) => key)), inverseFrequency))
-          * overlap / matchedWeight;
+        const lexical = matchedWeight ? cosineSimilarity(query, tfIdfVector(wordCounts(terms.map(({ key }) => key)), inverseFrequency))
+          * overlap / matchedWeight : 0;
+        strongestLectureMatch = Math.max(strongestLectureMatch, lexical);
+        const similarity = pilotRankScore(lexical, semantic, Boolean(semanticScores));
         locations.push({ text, number: page ?? slide, unit: page ? "PDF page" : "Slide", matched, matches, similarity, overlap, ocr });
       } else if (overlap > (best?.overlap ?? 0)) {
         best = { term: matched.get(matches[0]), overlap };
@@ -126,10 +136,11 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
     const coverage = lectureCoverage.get(candidate);
     const lecture = coverage || sections.some(({ page, slide }) => page || slide);
     const similarity = lecture
-      ? Math.max(top?.similarity ?? 0, cosineSimilarity(query, tfIdfVector(wordCounts(label.keys()), inverseFrequency)))
+      ? Math.max(strongestLectureMatch, cosineSimilarity(query, tfIdfVector(wordCounts(label.keys()), inverseFrequency)))
       : cosineSimilarity(query, tfIdfVector(counts, inverseFrequency));
-    const score = (materialContext[candidate.source] ?? 0) + 0.35 * similarity
+    const baseline = (materialContext[candidate.source] ?? 0) + 0.35 * similarity
       + 0.15 * keywords + 0.05 * dateProximity(overview.date, candidate.metadata.date);
+    const score = pilotRankScore(baseline, bestSemantic, Boolean(semanticScores));
     const labelMatch = [...label.keys()].find((term) => titleSet.has(term))
       ?? (candidate.source === "filename" ? [...label.keys()].find((term) => queryCounts.has(term)) : undefined);
     let { type, id, label: materialLabel, reason } = candidate;
@@ -141,8 +152,9 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
       const numbers = formatLectureLocations(topLocations.map(({ number }) => number));
       const plural = topLocations.length > 1;
       const topic = phrase ?? commonTerm;
-      const term = topic ? `“${topic}”` : "the overview";
-      const match = `${top.unit}${plural ? "s" : ""} ${numbers} ${plural ? "match" : "matches"} ${term}`;
+      const locationsLabel = `${top.unit}${plural ? "s" : ""} ${numbers}`;
+      const match = semanticScores && !topic ? `${locationsLabel} ${plural ? "cover" : "covers"} related content`
+        : `${locationsLabel} ${plural ? "match" : "matches"} ${topic ? `“${topic}”` : "the overview"}`;
       reason = priority ? `${reason} · ${match}` : match;
       if (topLocations.some(({ ocr }) => ocr)) reason += " · Includes OCR text";
     } else if (!direct && best) {
@@ -154,11 +166,14 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
       reason = priority ? `${reason} · ${match}` : match;
     } else if (direct && best) {
       reason = `Linked in the overview · text matches “${best.term}”`;
+    } else if (!direct && bestSemantic >= minimumSemanticEvidence && !labelMatch) {
+      reason = "Document text covers related content";
     }
     const detail = lectureCoverageReason(coverage);
     if (detail) reason += ` · ${detail}`;
     const relevant = priority || candidate.source === "topic-module"
-      || (score >= minimumCanvasRelevance && (candidate.source !== "course-file" || best || top));
+      || (baseline >= minimumCanvasRelevance && (candidate.source !== "course-file" || best || strongestLectureMatch > 0))
+      || (bestSemantic >= minimumSemanticEvidence && score >= 0.19);
     return { relevant, priority, direct, index, score, link: { type, id, label: materialLabel, reason } };
   }).filter(({ relevant }) => relevant)
     .sort((first, second) => second.priority - first.priority

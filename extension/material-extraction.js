@@ -53,9 +53,14 @@ function canvasFileFormat(candidate) {
   return materialFileFormat(candidate.metadata.contentType, candidate.metadata.filename, candidate.label);
 }
 
+function downloadableCanvasMaterial(target, candidate, format) {
+  return Object.hasOwn(materialFileMimeTypes, format)
+    && !(Number(candidate.metadata.size) > materialDownloadLimit(format)) && canvasMaterialDownloadUrl(target, candidate);
+}
+
 function materialExtractionOrder(target, candidates) {
-  const downloadable = (candidate) => candidate.type === "file" && canvasFileFormat(candidate)
-    && !(Number(candidate.metadata.size) > maxMaterialDownloadBytes) && canvasMaterialDownloadUrl(target, candidate);
+  const downloadable = (candidate) => candidate.type === "file"
+    && downloadableCanvasMaterial(target, candidate, canvasFileFormat(candidate));
   const fileFromCourse = candidates.find((candidate) => ["topic-module", "filename", "course-file"].includes(candidate.source)
     && downloadable(candidate));
   if (!fileFromCourse) return candidates;
@@ -71,9 +76,8 @@ function materialExtractionOrder(target, candidates) {
 }
 
 async function readCanvasMaterialFile(target, candidate, format, signal) {
-  if (!Object.hasOwn(materialFileMimeTypes, format)) return null;
-  const endpoint = canvasMaterialDownloadUrl(target, candidate);
-  if (!endpoint || Number(candidate.metadata.size) > maxMaterialDownloadBytes) return null;
+  const endpoint = downloadableCanvasMaterial(target, candidate, format);
+  if (!endpoint) return null;
   const response = await fetch(endpoint, {
     method: "GET", mode: "same-origin", credentials: "same-origin", redirect: "manual", cache: "no-store", signal,
   });
@@ -86,11 +90,12 @@ async function readCanvasMaterialFile(target, candidate, format, signal) {
   return readMaterialFileBytes(response, endpoint, format);
 }
 
-async function resolveUtkMaterialDownload(target, candidate, signal) {
-  if (target.origin !== utkCanvasOrigin || canvasId(candidate.id) !== candidate.id) return null;
+async function resolveHostedMaterialDownload(target, candidate, signal) {
+  if (typeof target.origin !== "string" || canvasUrl(target.origin)?.origin !== target.origin
+    || typeof candidate.id !== "string" || canvasId(candidate.id) !== candidate.id) return null;
   try {
     const { data } = await readCanvasApi(target.origin, `/api/v1/files/${candidate.id}/public_url`, signal);
-    return utkCanvasFileUrl(target.origin, data?.public_url);
+    return canvasHostedFileUrl(target.origin, data?.public_url);
   } catch (error) {
     if (error instanceof CanvasApiError && [403, 404, 410].includes(error.status)) return null;
     throw error;
@@ -133,7 +138,7 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
 
   async function downloadMaterial(candidate, format) {
     if (rateLimited || downloads >= maxMaterialDownloads || Date.now() >= deadline) return null;
-    if (!canvasMaterialDownloadUrl(target, candidate) || Number(candidate.metadata.size) > maxMaterialDownloadBytes) return null;
+    if (!downloadableCanvasMaterial(target, candidate, format)) return null;
     downloads += 1;
     const controller = new AbortController();
     const abortDownload = () => controller.abort();
@@ -143,7 +148,7 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
     let hostedUrl;
     try {
       bytes = await readCanvasMaterialFile(target, candidate, format, controller.signal);
-      if (bytes === canvasFileRedirect) hostedUrl = await resolveUtkMaterialDownload(target, candidate, controller.signal);
+      if (bytes === canvasFileRedirect) hostedUrl = await resolveHostedMaterialDownload(target, candidate, controller.signal);
     } catch (error) {
       if (signal.aborted || error instanceof CanvasVerificationError) throw error;
       throw new CanvasMaterialDownloadError(error);

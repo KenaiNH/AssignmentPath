@@ -1,7 +1,20 @@
 const maxMaterialDownloadBytes = 5 * 1024 * 1024;
+const maxPowerPointDownloadBytes = 10 * 1024 * 1024;
 const maxLectureLocations = 60;
 const maxLectureLocationText = 2000;
 const maxMaterialText = 40000;
+const maxSemanticSections = 96;
+const maxSemanticText = 1500;
+
+function materialDownloadLimit(format) {
+  return format === "pptx" ? maxPowerPointDownloadBytes : maxMaterialDownloadBytes;
+}
+
+function validSemanticInput(query, sections) {
+  const validText = (value) => typeof value === "string" && Boolean(value.trim()) && value.length <= maxSemanticText;
+  return validText(query) && Array.isArray(sections) && sections.length > 0
+    && sections.length <= maxSemanticSections && sections.every(validText);
+}
 const materialFileMimeTypes = Object.freeze({
   pdf: "application/pdf",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

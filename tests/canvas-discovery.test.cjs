@@ -141,10 +141,10 @@ test("finds a lecture with different word forms in a distant module when Files i
   const { calls, run } = simulateDiscovery([], (url) => {
     if (url.pathname === `${course}/modules`) return { json: [
       { id: 1, position: 1, name: "Lecture material", items: [
-        { type: "File", content_id: 41, title: "Introduction to Clustering and K-Means.pdf" },
-        { type: "File", content_id: 42, title: "Clustering solutions.pdf", locked_for_user: true },
-        { type: "File", content_id: 43, title: "Security Events.pdf" },
-        { type: "File", content_id: 44, title: "Incident Response.pdf" },
+        { type: "File", content_id: 41, title: "Clustering Retail Transactions.pdf" },
+        { type: "File", content_id: 42, title: "Clustering Answer Sheet.pdf", locked_for_user: true },
+        { type: "File", content_id: 43, title: "Project Planning.pdf" },
+        { type: "File", content_id: 44, title: "Spreadsheet Formatting.pdf" },
       ] },
       { id: 2, position: 2, name: "Policy", items: [] },
       { id: 3, position: 3, name: "Assignments", items: [
@@ -152,13 +152,13 @@ test("finds a lecture with different word forms in a distant module when Files i
       ] },
     ] };
     if (url.pathname === `${course}/files/41`) return { json: {
-      id: 41, display_name: "Introduction to Clustering and K-Means.pdf", "content-type": "application/pdf",
+      id: 41, display_name: "Clustering Retail Transactions.pdf", "content-type": "application/pdf",
     } };
     if (url.pathname === `${course}/files`) return { status: 403 };
     throw new Error(`Unexpected request: ${url}`);
   }, {
-    ...overview, title: "Homework 6 – Are These Security Events Really Clusters?",
-    description: "Read the incident response scenario. In your response, summarize the incident.",
+    ...overview, title: "Lab – Which Purchases Form Clusters?",
+    description: "Read the practice scenario and record your observations in the worksheet.",
   });
   const { candidates } = await run();
   assert.deepEqual(Array.from(candidates, ({ id, source }) => [id, source]), [["41", "topic-module"]]);

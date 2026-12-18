@@ -60,6 +60,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         operation = withResultsRecord(target, (saved) => requireResultsClaim(saved, message.scanToken))
           .then(() => parseHostedCanvasDocument(target.origin, message.format, message.url));
         break;
+      case "score-semantic":
+        operation = withResultsRecord(target, (saved) => requireResultsClaim(saved, message.scanToken))
+          .then(() => scoreCanvasSemantic(target, message.query, message.sections));
+        break;
       default:
         return;
     }

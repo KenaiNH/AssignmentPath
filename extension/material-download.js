@@ -1,32 +1,32 @@
-const utkCanvasOrigin = "https://utk.instructure.com";
-const utkCanvasFileOrigin = "https://inst-fs-iad-prod.inscloudgate.net";
-const utkCanvasDeliveryOrigin = "https://cdn.inst-fs-iad-prod.inscloudgate.net";
+const canvasFileServiceOrigin = "https://inst-fs-iad-prod.inscloudgate.net";
+const canvasFileDeliveryOrigin = "https://cdn.inst-fs-iad-prod.inscloudgate.net";
 const maxMaterialDownloadMs = 4500;
 
-function utkCanvasFileUrl(origin, value) {
-  if (origin !== utkCanvasOrigin || typeof value !== "string") return null;
+function canvasHostedFileUrl(origin, value) {
+  if (typeof origin !== "string" || canvasUrl(origin)?.origin !== origin || typeof value !== "string") return null;
   let url;
   try { url = new URL(value); } catch { return null; }
   const tokens = url.searchParams.getAll("token");
-  if (url.origin !== utkCanvasFileOrigin || url.username || url.password || url.hash || tokens.length !== 1 || !tokens[0]
+  if (url.origin !== canvasFileServiceOrigin || url.username || url.password || url.hash || tokens.length !== 1 || !tokens[0]
     || !/^\/files\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/[^/]+$/i.test(url.pathname)
     || [...url.searchParams.keys()].some((key) => key !== "token")) return null;
   return url;
 }
 
-function utkCanvasDeliveryUrl(endpoint, location) {
+function canvasFileDeliveryUrl(endpoint, location) {
   if (typeof location !== "string" || !location) return null;
   let url;
   try { url = new URL(location, endpoint); } catch { return null; }
-  return url.origin === utkCanvasDeliveryOrigin && !url.username && !url.password && !url.hash ? url : null;
+  return url.origin === canvasFileDeliveryOrigin && !url.username && !url.password && !url.hash ? url : null;
 }
 
 async function readMaterialFileBytes(response, endpoint, format) {
+  const limit = materialDownloadLimit(format);
   const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
   if (!response.ok || response.redirected || response.url !== endpoint.href || !response.body
     || !(contentType === materialFileMimeTypes[format] || contentType === "application/octet-stream"
       || (format !== "pdf" && contentType === "application/zip"))
-    || Number(response.headers.get("content-length")) > maxMaterialDownloadBytes) {
+    || Number(response.headers.get("content-length")) > limit) {
     await response.body?.cancel();
     return null;
   }
@@ -39,7 +39,7 @@ async function readMaterialFileBytes(response, endpoint, format) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxMaterialDownloadBytes) {
+      if (size > limit) {
         await reader.cancel();
         return null;
       }

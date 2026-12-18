@@ -7,7 +7,7 @@ AssignmentPath is a Chrome extension that finds related course materials when yo
 1. Clone or download this repository and extract it if you downloaded a ZIP.
 2. Open `chrome://extensions` in Chrome and turn on **Developer mode**.
 3. Click **Load unpacked** and select the repository’s `extension` folder. [Chrome’s installation guide](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world)
-4. Sign in to Canvas on your school’s `instructure.com` site. Refresh any Canvas tab you already had open, then click an assignment or quiz link from inside a course in the same tab.
+4. Sign in to Canvas on your `instructure.com` site. Refresh any Canvas tab you already had open, then click an assignment or quiz link from inside a course in the same tab.
 
 ## How it works
 
