@@ -1,5 +1,5 @@
 importScripts("canvas-routes.js", "material-links.js", "material-limits.js", "material-download.js",
-  "results-cache.js", "material-index.js", "document-parser.js");
+  "results-cache.js", "material-index.js", "document-parser.js", "pdf-viewer-request.js");
 
 const clickLifetimeMs = 8000;
 const clicks = new Map();
@@ -19,9 +19,21 @@ function recordClick(tabId, source, destination, route) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  const source = canvasUrl(sender.url);
-  if (!source || sender.id !== chrome.runtime.id || sender.frameId !== 0
+  if (sender.id !== chrome.runtime.id || sender.frameId !== 0
     || sender.documentLifecycle !== "active" || !sender.documentId || !sender.tab) return;
+  if (message?.type === "load-canvas-pdf") {
+    takePdfViewerRequest(message.request, sender).then(respond, () => respond({}));
+    return true;
+  }
+
+  const source = canvasUrl(sender.url);
+  if (!source) return;
+  if (message?.type === "open-canvas-pdf") {
+    const target = verifiedResultsTarget(source, message.target);
+    if (!target) return;
+    openPdfViewer(target, message.fileId, message.page, sender).then(respond, () => respond(false));
+    return true;
+  }
 
   const tabId = sender.tab.id;
   if (message?.type === "canvas-results") {
@@ -46,6 +58,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "material-open":
         operation = beginMaterialExtraction(target, message.scanToken, message.source);
         break;
+      case "course-index":
+        operation = readCourseMaterialIndex(target);
+        break;
       case "material-commit":
         operation = commitMaterialExtraction(target, message.scanToken, message.source, message.token, message.extraction);
         break;
@@ -63,6 +78,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "score-semantic":
         operation = withResultsRecord(target, (saved) => requireResultsClaim(saved, message.scanToken))
           .then(() => scoreCanvasSemantic(target, message.query, message.sections));
+        break;
+      case "score-indexed-semantic":
+        operation = scoreCanvasSemantic(target, message.query, message.sections);
         break;
       default:
         return;

@@ -24,7 +24,8 @@ const empty = { ...original, links: [] };
 const source = { type: "file", id: "84", format: "pdf", version: "file-1" };
 const indexedPdf = { segments: [{ page: 35, text: "Photosynthesis" }, { page: 58, text: "Database joins" }], truncated: true,
   coverage: { total: 70, noText: [3], hidden: 0, timedOut: false } };
-const officeSource = { type: "file", id: "85", format: "pptx", version: "file-1" };
+const officeSource = { type: "file", id: "85", format: "pptx", version: "file-1",
+  link: { type: "file", id: "85", label: "Notes deck" } };
 const indexedSlides = { segments: [{ slide: 35, text: "Speaker notes", ocr: true }], truncated: true,
   coverage: { total: 40, noText: [], hidden: 0, timedOut: false, ocrLimited: true } };
 
@@ -93,9 +94,20 @@ async function testResultsCache(phase) {
   assertResults(!hitToken, "Completed results must not claim another scan.");
   assertResults(hit.links.map(({ id }) => id).join() === "84,course-guide", "The saved link order must survive reopening.");
   assertResults(hit.scannedAt === original.scannedAt, "Reopening must retain the original scan date.");
+  const { materials } = await readCourseMaterialIndex(testAssignment);
+  assertResults(materials.some(({ link, extraction }) => link.id === "84" && extraction.segments[0].page === 35),
+    "Older file entries must be searchable when the saved result supplies their label.");
+  assertResults(materials.some(({ link }) => link.id === "85" && link.label === "Notes deck"),
+    "Course search must include indexed files that were absent from the saved results.");
+  const { result: otherResults } = await beginCanvasResults(secondAssignment, false);
+  assertResults(otherResults.links[0].pdfPages.join() === "58", "PDF jump pages must survive cache reopening.");
   for (const target of [testQuiz, otherAccount, otherCourse, otherOrigin]) {
     const { result, token } = await beginCanvasResults(target, false);
     assertResults(!token && result.links.length === 0, "A completed empty result must be a scoped cache hit.");
+  }
+  for (const target of [otherAccount, otherCourse, otherOrigin]) {
+    const { materials: isolatedMaterials } = await readCourseMaterialIndex(target);
+    assertResults(!isolatedMaterials.length, "Course search must keep accounts, sites, and courses isolated.");
   }
   const legacy = await beginCanvasResults(legacyTarget, false);
   assertResults(!legacy.result && legacy.token, "Bundled sample rows must be superseded by real discovery.");

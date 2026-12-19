@@ -1,6 +1,6 @@
 # AssignmentPath extension
 
-AssignmentPath opens the materials panel when a student follows an assignment or quiz link in Canvas. It verifies the Canvas session and overview, then shows saved results or discovers and ranks course materials locally. The toolbar offers an interactive preview of the panel states.
+AssignmentPath opens the materials panel when a student follows an assignment or quiz link in Canvas. It verifies the Canvas session and overview, then shows saved results or discovers and ranks course materials locally. The toolbar can reopen the panel and launch an interactive preview.
 
 ## Use it in Canvas
 
@@ -8,7 +8,7 @@ AssignmentPath opens the materials panel when a student follows an assignment or
 2. Select **Load unpacked** and choose the `extension` directory. If AssignmentPath is already loaded, select **Reload** on its extension card.
 3. Refresh any Canvas tab that was already open. From inside a course, click an assignment or quiz link in the current tab. Pressing Enter on a focused link works too.
 
-The content script is enabled on HTTPS `*.instructure.com` sites. Supported destinations are `/courses/{course_id}/assignments/{id}` and `/courses/{course_id}/quizzes/{id}`, including assignment-backed quiz overviews. A matching Canvas module item can also open the panel when it redirects to a same-course overview. New-tab opens, direct visits, reloads, history navigation, and quiz attempt pages leave the panel hidden. Leaving the overview removes the panel and cancels pending loading. Press Escape while focused in the panel to dismiss it.
+The content script is enabled on HTTPS `*.instructure.com` sites. Supported destinations are `/courses/{course_id}/assignments/{id}` and `/courses/{course_id}/quizzes/{id}`, including assignment-backed quiz overviews. A matching Canvas module item can also open the panel when it redirects to a same-course overview. After a direct visit, reload, or history navigation, choose **Open related materials** from the AssignmentPath toolbar menu. The toolbar uses the active tab and accepts assignment and quiz overviews. Leaving the overview removes the panel and cancels pending loading. Press Escape while focused in the panel to dismiss it.
 
 The Canvas panel uses the browser's light or dark preference. After a confirmed click, AssignmentPath uses the browser's Canvas session to verify the current account and the clicked overview on the same Canvas site. A closed assignment can still be verified when Canvas explicitly allows the student to view it. If verification fails, the panel withholds saved results. Returning to the Canvas tab rechecks access before restoring the visible results.
 
@@ -24,11 +24,17 @@ AssignmentPath extracts visible text from Canvas Pages in an inert HTML template
 
 Ranking keeps accessible links from the overview first, followed by files and Pages in the explicitly named module and then the module containing the overview. Within each group, TF-IDF similarity, title keywords, numbered topics, and date proximity determine the order. Related word forms and a small set of equivalent phrases contribute to matches. A lecture's strongest matching location contributes to its rank. The panel shows up to three matching slides or pages per file, how many locations were checked when coverage is partial, and which inspected locations had no extractable text.
 
+Select a PDF page number to open the AssignmentPath viewer in a new tab at that page. Scroll through the full PDF or enter another page number in the toolbar. The viewer reads up to 5 MiB through the current Canvas session and renders the PDF locally. It offers both **Open in Canvas** and **Download PDF** as fallbacks. The file title also opens the standard Canvas file page. PowerPoint matches continue to show slide numbers. Refresh older saved results if they lack clickable page numbers.
+
 When a PDF page or PowerPoint slide has no selectable words, AssignmentPath can try English OCR on up to six locations per file. It renders PDF pages and reads embedded PNG or JPEG pictures from PowerPoint. The extension bundles the recognition engine and language data, runs recognition locally, and stores the resulting text and location in the same index. Results identify matches that include OCR text and report limited OCR coverage. Image quality and file limits affect what the extension can read. [Tesseract.js local installation](https://github.com/naptha/tesseract.js/blob/v6.0.1/docs/local-installation.md)
 
 Select **Refresh materials** to apply the ranking to an existing saved list or to check for course changes. The extension indexes bounded extracted text under the verified account and course and reuses it when the source and extractor versions match. If a refresh is interrupted after verification, the panel keeps the last completed list. **Clear saved course results** removes both saved lists and indexed material text for the current account and course. The next qualifying click discovers materials again. Results from the bundled sample build are replaced by real discovery on the first verified open.
 
-## Compare the local model
+## Refine results and try the local model
+
+Enter a phrase or acronym under **Search indexed materials** to search up to 64 materials with saved course text. This reuses the local index and does not start a new Canvas discovery pass or file downloads. **Clear search** restores recommendations for the assignment. Some older index records can join the search after a refresh supplies their file title or page link.
+
+When results are sparse or mostly based on metadata, select **Find similar concepts** to apply the optional 70% keyword and context score and 30% MiniLM similarity. It scores text already available to the panel. **Use keyword search** switches back. The two temporary search modes leave the saved recommendations intact.
 
 On an assignment or quiz overview, select **Compare local model**, then open **Compare the top three results**. This runs one discovery and extraction pass and ranks those materials twice. The pilot uses 70% of the current score and 30% MiniLM similarity within the existing priority groups. The normal search stays in the saved results.
 

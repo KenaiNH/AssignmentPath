@@ -86,7 +86,9 @@ function canvasScanLines(scan) {
 
 function renderCanvasResults(request, status, result = request.comparison?.result ?? request.result, searching = "") {
   const { panel, target } = request;
-  const materials = Array.isArray(result?.links) ? result.links : [];
+  const view = request.indexedView;
+  const shown = view?.links ?? result?.links;
+  const materials = Array.isArray(shown) ? shown : [];
   const links = [];
   for (const material of materials) {
     const path = materialPath(material, target.courseId);
@@ -95,12 +97,13 @@ function renderCanvasResults(request, status, result = request.comparison?.resul
       href: new URL(path, target.origin).href,
       label: material.label,
       reason: typeof material.reason === "string" ? material.reason : "",
+      pdfPages: materialPdfPageMatches(material, target.courseId),
     });
   }
-  const invalidResults = result && (!Array.isArray(result.links) || links.length !== materials.length);
+  const invalidResults = (view || result) && (!Array.isArray(shown) || links.length !== materials.length);
   const errorMessage = status || (invalidResults ? "Some materials could not be displayed. Try refreshing the results." : "");
   const state = errorMessage ? "error" : links.length ? "results" : "empty";
-  const coverageMessage = result?.coverage === "limited"
+  const coverageMessage = !view && result?.coverage === "limited"
     ? "Some materials may be missing or ranked using their titles and module context." : "";
   const scannedAt = request.result?.scannedAt;
   const scanGroups = [];
@@ -110,7 +113,7 @@ function renderCanvasResults(request, status, result = request.comparison?.resul
   if (request.scanAttempt) scanGroups.push({ label: "Interrupted scan", lines: canvasScanLines(request.scanAttempt) });
   panel.render(state, {
     links,
-    status: errorMessage || coverageMessage || (links.length ? "" : "No related materials could be found."),
+    status: errorMessage || coverageMessage || (links.length ? "" : view ? "No matches in the indexed course materials." : "No related materials could be found."),
     scannedAt: Number.isSafeInteger(scannedAt) && scannedAt > 0 && scannedAt <= 8640000000000000 ? scannedAt : undefined,
     canRefresh: true,
     canClear: Boolean(request.result),
@@ -120,7 +123,12 @@ function renderCanvasResults(request, status, result = request.comparison?.resul
     searching,
     canCancelSearch: request.canCancelWider,
     scanGroups,
-    searchFeedback: request.widerFeedback,
+    searchFeedback: view ? "" : request.widerFeedback,
+    canRefine: true,
+    canTrySimilar: materials.length < 3 || materials.filter((material) => material?.contentMatch).length < 2,
+    activeQuery: view?.query,
+    semanticActive: view?.semantic,
+    viewStatus: view && `${view.semantic ? "70/30 local model" : "Keyword search"} · ${view.checked} materials checked.${view.corpus.limited ? " Search reached its local index limit." : ""}`,
     comparison: request.comparison?.report,
     refreshLabel: errorMessage ? "Retry materials scan" : "Refresh materials",
   });
@@ -133,6 +141,42 @@ async function sendCanvasMessage(message) {
   } catch (error) {
     if (!handleCanvasRuntimeError(error)) throw error;
   }
+}
+
+async function openCanvasPdfPage(request, { fileId, page }) {
+  if (!request.target || !isCurrentCanvasPanel(request)) return;
+  try {
+    const opened = await sendCanvasMessage({ type: "open-canvas-pdf", target: request.target, fileId, page });
+    if (opened || !isCurrentCanvasPanel(request)) return;
+  } catch (error) {
+    if (handleCanvasRuntimeError(error) || !isCurrentCanvasPanel(request)) return;
+  }
+  if (!request.busy) renderCanvasResults(request, "Could not open the PDF viewer. You can still open the Canvas file.");
+}
+
+async function loadCanvasPdfForViewer(message) {
+  const signal = AbortSignal.timeout(canvasVerificationTimeoutMs + maxMaterialDownloadMs);
+  const { target } = await verifyCanvasOverview(location.href, signal);
+  requireSameCanvasTarget(message.target, target);
+  if (message.type === "canvas-pdf-session") return { verified: true };
+
+  const path = materialPath({ type: "file", id: message.fileId }, target.courseId);
+  if (!path) return {};
+  const { data: file } = await readCanvasApi(target.origin, `/api/v1${path}`, signal);
+  if (canvasId(file?.id) !== message.fileId || !canvasResourceAvailable(file, Date.now())) return {};
+  const label = file.display_name || file.filename || "Canvas PDF";
+  const candidate = canvasMaterialCandidate({ type: "file", id: message.fileId, label }, "", "course-file", file);
+  if (canvasFileFormat(candidate) !== "pdf") return {};
+  if (Number(file.size) > materialDownloadLimit("pdf")) return { oversized: true };
+  const bytes = await readCanvasMaterialFile(target, candidate, "pdf", signal);
+  if (bytes === oversizedCanvasMaterial) return { oversized: true };
+  if (bytes === canvasFileRedirect) {
+    const hosted = await resolveHostedMaterialDownload(target, candidate, signal);
+    return hosted ? { hostedUrl: hosted.href, label: candidate.label } : {};
+  }
+  if (!bytes || bytes === unavailableCanvasMaterial) return {};
+  await requireCanvasScanUser(target, signal);
+  return { data: encodeCanvasMaterial(bytes), label: candidate.label };
 }
 
 async function messageResultsCache(target, action, details = {}) {
@@ -151,6 +195,103 @@ function selectSemanticSections(texts) {
       ? Math.floor(sections.length / 2) : Math.round(slot * (sections.length - 1) / (count - 1))]);
   });
   return { selected, total: groups.reduce((count, { length }) => count + length, 0) };
+}
+
+function rememberCanvasSearchMaterials(request, candidates, texts, coverage = new Map()) {
+  const materials = request.searchMaterials ??= new Map();
+  for (const candidate of candidates) {
+    const segments = texts.get(candidate);
+    if (!segments?.length) continue;
+    const key = `${candidate.type}:${candidate.id}`;
+    if (materials.size >= maxCourseSearchMaterials && !materials.has(key)) break;
+    materials.set(key, { candidate, segments, coverage: coverage.get(candidate) });
+  }
+}
+
+function savedCanvasMaterialSource({ source, reason }) {
+  if (canvasMaterialSources.includes(source)) return source;
+  if (reason?.startsWith("Linked in the overview")) return "direct";
+  if (reason?.startsWith("Module named in the overview")) return "named-module";
+  if (reason?.startsWith("Same module as this overview")) return "same-module";
+  return "course-file";
+}
+
+async function canvasSearchCorpus(request, target, signal) {
+  const indexed = await messageResultsCache(target, "course-index");
+  signal.throwIfAborted();
+  const materials = new Map();
+  for (const link of request.result?.links ?? request.partial?.result?.links ?? []) {
+    const source = savedCanvasMaterialSource(link);
+    const context = { direct: "Linked in the overview", "named-module": "Module named in the overview",
+      "same-module": "Same module as this overview" };
+    const candidate = { ...link, source, reason: context[source] ?? link.reason, metadata: {} };
+    materials.set(`${link.type}:${link.id}`, { candidate });
+  }
+  for (const [key, record] of request.searchMaterials ?? []) materials.set(key, record);
+  for (const { link, extraction, format } of indexed.materials) {
+    const key = `${link.type}:${link.id}`;
+    const item = materials.get(key);
+    if (item?.segments?.length) continue;
+    const { segments, coverage } = extraction;
+    const candidate = item?.candidate ?? { ...link, reason: "Indexed course material", source: "course-file", metadata: {} };
+    materials.set(key, { candidate, segments, coverage: coverage && {
+      ...coverage, inspected: segments.length + coverage.noText.length + coverage.hidden, unit: format === "pdf" ? "PDF page" : "slide",
+    } });
+  }
+  const records = [...materials.values()];
+  const candidates = [];
+  const texts = new Map();
+  const lectureCoverage = new Map();
+  const priority = ({ candidate, segments }) => (materialPriority[candidate.source] ?? 0) + Number(Boolean(segments?.length));
+  records.sort((first, second) => priority(second) - priority(first));
+  for (const { candidate, segments, coverage } of records) {
+    candidates.push(candidate);
+    if (segments?.length) texts.set(candidate, segments);
+    if (coverage) lectureCoverage.set(candidate, coverage);
+    if (candidates.length >= maxCourseSearchMaterials) break;
+  }
+  return { candidates, texts, lectureCoverage, limited: indexed.limited || materials.size > maxCourseSearchMaterials };
+}
+
+async function rerankIndexedCanvasMaterials(request, target, overview, action, submittedQuery) {
+  const { signal } = request.controller;
+  const query = action === "refine" ? submittedQuery.trim().slice(0, 160) : request.indexedView?.query ?? "";
+  if (action === "reset-query" || (!query && action !== "similar")) {
+    request.indexedView = undefined;
+    request.comparison = undefined;
+    renderCanvasResults(request, request.partial?.status, request.partial?.result);
+    return;
+  }
+  const cachedCorpus = request.indexedView?.corpus;
+  const corpus = cachedCorpus ?? await canvasSearchCorpus(request, target, signal);
+  const activeOverview = query ? { ...overview, title: query, description: "" } : overview;
+  let semantic;
+  if (action === "similar") {
+    const { selected } = selectSemanticSections(corpus.texts);
+    const instructions = extractCanvasHtmlText(activeOverview.description).segments[0]?.text ?? "";
+    const text = `${activeOverview.title}\n${instructions}`.trim().slice(0, maxSemanticText);
+    if (!selected.length || !text) {
+      renderCanvasResults(request, "The local model needs extractable course text. Refresh materials or search more course files.");
+      return;
+    }
+    const scores = await messageResultsCache(target, "score-indexed-semantic", {
+      query: text, sections: selected.map(({ text: section }) => section.slice(0, maxSemanticText)),
+    });
+    signal.throwIfAborted();
+    if (scores.timedOut) {
+      renderCanvasResults(request, "The local model reached its time limit. Showing the previous search.");
+      return;
+    }
+    semantic = new Map(selected.map((section, index) => [section, scores.scores[index]]));
+  }
+  const candidates = query ? corpus.candidates.filter((candidate) => corpus.texts.has(candidate)) : corpus.candidates;
+  const links = rankCanvasMaterials(activeOverview, candidates, corpus.texts, corpus.lectureCoverage, semantic, { focused: Boolean(query) });
+  if (!cachedCorpus || semantic) await requireCanvasScanUser(target, signal);
+  signal.throwIfAborted();
+  if (!isCurrentCanvasPanel(request)) return;
+  request.indexedView = { query, links, corpus, checked: candidates.length, semantic: Boolean(semantic) };
+  request.comparison = undefined;
+  renderCanvasResults(request);
 }
 
 async function compareCanvasRankings(request, target, overview, claim, ranked, candidates, texts, lectureCoverage, scanStarted) {
@@ -252,12 +393,14 @@ async function openOrDiscoverMaterials(request, target, overview, action, scanSt
       if (request.comparison) request.comparison.result = request.result;
     } else {
       request.result = await messageResultsCache(target, "commit", { token: claim.token, result: ranked });
+      committed = true;
       request.widerProgress = undefined;
       request.initialFiles = new Set(excludedFiles);
+      request.searchMaterials = undefined;
+      rememberCanvasSearchMaterials(request, candidates, texts, lectureCoverage);
       for (const [id, outcome] of fileOutcomes ?? []) {
         if (outcome === "read") request.initialFiles.add(id);
       }
-      committed = true;
     }
     if (isCurrentCanvasPanel(request)) renderCanvasResults(request, comparisonStatus);
   } finally {
@@ -315,6 +458,7 @@ async function searchWiderCanvasMaterials(request, target, overview) {
     request.result = await messageResultsCache(target, "commit", { token, result });
     committed = true;
     request.widerProgress = progress;
+    rememberCanvasSearchMaterials(request, candidates, extraction.texts, extraction.lectureCoverage);
     request.partial = undefined;
     request.widerFeedback = added.length ? `${added.length} more ${added.length === 1 ? "match" : "matches"} found.` : "No new matches in this batch.";
     if (state === "end") request.widerFeedback += " Reached the end of the course Files listing.";
@@ -342,28 +486,45 @@ function requireSameCanvasTarget(previous, target) {
   }
 }
 
-async function runCanvasResults(request, action) {
+async function runCanvasResults(request, action, query = "") {
   if (!request || !isCurrentCanvasPanel(request) || request.busy || !canvasRuntimeAvailable()) return;
   request.busy = true;
   const scanStarted = action === "compare" ? performance.now() : undefined;
+  const indexedSearch = ["refine", "similar", "keyword", "reset-query"].includes(action);
   request.controller = new AbortController();
   request.widerCanceled = false;
   let timeout = setTimeout(() => request.controller.abort(), canvasVerificationTimeoutMs);
   let verified = false;
   try {
+    if (indexedSearch && request.target && request.overview) {
+      verified = true;
+      renderCanvasResults(request, undefined, undefined, action === "similar" ? "Finding similar concepts locally…" : "Searching indexed materials…");
+      clearTimeout(timeout);
+      timeout = setTimeout(() => request.controller.abort(), canvasDiscoveryTimeoutMs);
+      await rerankIndexedCanvasMaterials(request, request.target, request.overview, action, query);
+      return;
+    }
     request.panel.render("loading");
     const { target, overview } = await verifyCanvasOverview(location.href, request.controller.signal);
     clearTimeout(timeout);
     if (!isCurrentCanvasPanel(request)) return;
     requireSameCanvasTarget(request.target, target);
     request.target = target;
+    request.overview = overview;
     verified = true;
 
+    if (indexedSearch) {
+      timeout = setTimeout(() => request.controller.abort(), canvasDiscoveryTimeoutMs);
+      await rerankIndexedCanvasMaterials(request, target, overview, action, query);
+      return;
+    }
     if (action !== "check") {
       if (action !== "wider") request.partial = undefined;
       request.comparison = undefined;
       request.scanAttempt = undefined;
       request.widerFeedback = undefined;
+      request.indexedView = undefined;
+      if (request.panel.query) request.panel.query.value = "";
     }
     if (action === "clear") {
       await messageResultsCache(target, "clear");
@@ -371,6 +532,7 @@ async function runCanvasResults(request, action) {
       request.result = undefined;
       request.widerProgress = undefined;
       request.initialFiles = undefined;
+      request.searchMaterials = undefined;
       request.panel.render("empty", { status: "Saved results for this course were cleared.", canRefresh: true });
     } else if (action === "check") {
       renderCanvasResults(request, request.partial?.status, request.partial?.result);
@@ -398,6 +560,8 @@ async function runCanvasResults(request, action) {
                 : "Could not finish searching more course files.";
         if (request.result) message += " Showing saved results.";
       }
+      if (indexedSearch) message = action === "similar" ? "The local model could not finish. Showing the previous search."
+        : "Could not search the local course index. Showing the previous search.";
       renderCanvasResults(request, message, request.result ?? request.partial?.result);
     } else {
       request.result = undefined;
@@ -406,6 +570,10 @@ async function runCanvasResults(request, action) {
       request.scanAttempt = undefined;
       request.widerProgress = undefined;
       request.initialFiles = undefined;
+      request.searchMaterials = undefined;
+      request.indexedView = undefined;
+      request.overview = undefined;
+      if (request.panel.query) request.panel.query.value = "";
       const status = error instanceof CanvasVerificationError ? error.message : canvasAccessMessage;
       request.panel.render("error", { status });
     }
@@ -415,7 +583,7 @@ async function runCanvasResults(request, action) {
     request.busy = false;
     if (request.recheckOnFinish) {
       request.recheckOnFinish = false;
-      if (request.result || request.partial) void runCanvasResults(request, "check");
+      if (request.result || request.partial || request.indexedView) void runCanvasResults(request, "check");
     }
   }
 }
@@ -443,7 +611,7 @@ async function mountCanvasPanel(request) {
   host.setAttribute("aria-label", "AssignmentPath materials");
   const shadow = host.attachShadow({ mode: "open" });
   shadow.adoptedStyleSheets = [stylesheet];
-  const panel = createMaterialsPanel((path) => new URL(path, stylesheetUrl).href);
+  const panel = createMaterialsPanel((path) => new URL(path, stylesheetUrl).href, (page) => void openCanvasPdfPage(request, page));
   panel.setTheme(panelTheme.matches ? "dark" : "light");
   shadow.append(panel.element);
   shadow.addEventListener("keydown", (event) => {
@@ -454,13 +622,20 @@ async function mountCanvasPanel(request) {
   request.panel = panel;
   content.after(host);
   for (const [button, action] of [[panel.refresh, "refresh"], [panel.clear, "clear"], [panel.compare, "compare"],
-    [panel.searchMore, "wider"]]) {
+    [panel.searchMore, "wider"], [panel.similar, "similar"], [panel.keyword, "keyword"], [panel.resetQuery, "reset-query"]]) {
     button.addEventListener("click", (event) => {
       if (!event.isTrusted) return;
+      if (action === "reset-query") panel.query.value = "";
       panel.heading.focus({ preventScroll: true });
       void runCanvasResults(request, action);
     });
   }
+  panel.refine.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!event.isTrusted) return;
+    panel.heading.focus({ preventScroll: true });
+    void runCanvasResults(request, "refine", panel.query.value);
+  });
   panel.cancelSearch.addEventListener("click", (event) => {
     if (event.isTrusted) cancelWiderCanvasSearch(request);
   });
@@ -505,7 +680,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible" || !currentPanel || !canvasRuntimeAvailable()) return;
   if (currentPanel.busy) {
     currentPanel.recheckOnFinish = true;
-  } else if (currentPanel.result || currentPanel.partial) {
+  } else if (currentPanel.result || currentPanel.partial || currentPanel.indexedView) {
     void runCanvasResults(currentPanel, "check");
   }
 }, canvasListenerOptions);
@@ -515,8 +690,16 @@ panelTheme.addEventListener("change", () => {
 
 if (canvasRuntimeAvailable()) {
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id === chrome.runtime?.id && message?.type === "canvas-overview-open") {
+    if (sender.id !== chrome.runtime?.id) return;
+    if (["canvas-pdf-bytes", "canvas-pdf-session"].includes(message?.type) && !sender.tab && message.target) {
+      loadCanvasPdfForViewer(message).then(respond, () => respond({}));
+      return true;
+    } else if (message?.type === "canvas-overview-open") {
       respond(openCanvasPanel(message.path));
+    } else if (message?.type === "canvas-overview-toolbar" && sender.url === chrome.runtime.getURL("popup.html")) {
+      const opened = openCanvasPanel(currentOverviewPath());
+      if (opened) currentPanel?.panel?.heading.focus({ preventScroll: true });
+      respond(opened);
     }
   });
   if (currentOverviewPath()) {

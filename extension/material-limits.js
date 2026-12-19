@@ -5,6 +5,7 @@ const maxLectureLocationText = 2000;
 const maxMaterialText = 40000;
 const maxSemanticSections = 96;
 const maxSemanticText = 1500;
+const maxCourseSearchMaterials = 64;
 
 function materialDownloadLimit(format) {
   return format === "pptx" ? maxPowerPointDownloadBytes : maxMaterialDownloadBytes;

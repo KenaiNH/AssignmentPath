@@ -71,7 +71,7 @@ async function parseCanvasDocument(format, data) {
   return response.result;
 }
 
-async function parseHostedCanvasDocument(origin, format, value) {
+async function readHostedCanvasDocument(origin, format, value) {
   const endpoint = canvasHostedFileUrl(origin, value);
   if (!endpoint || !Object.hasOwn(materialFileMimeTypes, format)) return {};
   const download = await fetchHostedCanvasFile(endpoint);
@@ -84,7 +84,12 @@ async function parseHostedCanvasDocument(origin, format, value) {
   const bytes = await readMaterialFileBytes(response, download.endpoint, format);
   if (bytes === oversizedCanvasMaterial) return { oversized: true };
   if (bytes === unavailableCanvasMaterial) return { unavailable: true };
-  return bytes ? { extracted: await parseCanvasDocument(format, encodeCanvasMaterial(bytes)) } : {};
+  return bytes ? { data: encodeCanvasMaterial(bytes) } : {};
+}
+
+async function parseHostedCanvasDocument(origin, format, value) {
+  const { data, ...status } = await readHostedCanvasDocument(origin, format, value);
+  return data ? { extracted: await parseCanvasDocument(format, data) } : status;
 }
 
 async function scoreCanvasSemantic(target, query, sections) {

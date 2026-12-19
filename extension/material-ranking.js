@@ -68,9 +68,17 @@ function pilotRankScore(baseline, semantic, enabled) {
   return enabled ? 0.7 * baseline + 0.3 * semantic : baseline;
 }
 
-function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new Map(), semanticScores) {
+function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new Map(), semanticScores, { focused = false } = {}) {
   const instructions = extractCanvasHtmlText(overview.description).segments[0]?.text ?? "";
-  const queryTerms = (text) => materialTerms(text).filter(({ surface }) => !lectureBoilerplate.has(surface));
+  const shortAcronyms = new Set(focused ? (overview.title.match(/\b[A-Z]{2}\b/g) ?? []).map((word) => word.toLowerCase()) : []);
+  const termsFor = (text) => {
+    const terms = materialTerms(text);
+    if (shortAcronyms.size) {
+      for (const word of titleWords(text).filter((value) => shortAcronyms.has(value))) terms.push({ key: word, surface: word });
+    }
+    return terms;
+  };
+  const queryTerms = (text) => termsFor(text).filter(({ surface }) => !lectureBoilerplate.has(surface));
   const titleTerms = queryTerms(overview.title);
   const instructionTerms = queryTerms(instructions);
   const titleSet = new Set(titleTerms.map(({ key }) => key));
@@ -81,10 +89,10 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
   const queryTopics = numberedTopics(overview.title);
   const documents = candidates.map((candidate) => {
     const sections = (texts.get(candidate) ?? []).map((segment) => ({
-      ...segment, terms: materialTerms(segment.text), semantic: semanticScores?.get(segment) ?? 0,
+      ...segment, terms: termsFor(segment.text), semantic: semanticScores?.get(segment) ?? 0,
     }));
     const filename = `${candidate.label} ${candidate.metadata.filename ?? ""}`;
-    const label = new Map(materialTerms(filename).map(({ key, surface }) => [key, surface]));
+    const label = new Map(termsFor(filename).map(({ key, surface }) => [key, surface]));
     return { candidate, sections, label, counts: wordCounts([...label.keys(),
       ...sections.flatMap(({ terms }) => terms.map(({ key }) => key))]) };
   });
@@ -171,10 +179,15 @@ function rankCanvasMaterials(overview, candidates, texts, lectureCoverage = new 
     }
     const detail = lectureCoverageReason(coverage);
     if (detail) reason += ` · ${detail}`;
-    const relevant = priority || candidate.source === "topic-module"
-      || (baseline >= minimumCanvasRelevance && (candidate.source !== "course-file" || best || strongestLectureMatch > 0))
-      || (bestSemantic >= minimumSemanticEvidence && score >= 0.19);
-    return { relevant, priority, direct, index, score, link: { type, id, label: materialLabel, reason } };
+    const semanticMatch = bestSemantic >= minimumSemanticEvidence && score >= 0.19;
+    const relevant = focused ? strongestLectureMatch > 0 || best || labelMatch || semanticMatch
+      : priority || candidate.source === "topic-module"
+        || (baseline >= minimumCanvasRelevance && (candidate.source !== "course-file" || best || strongestLectureMatch > 0)) || semanticMatch;
+    const pdfPages = type === "file" && top?.unit === "PDF page" ? topLocations.map(({ number }) => number) : undefined;
+    return { relevant, priority, direct, index, score, link: { type, id, label: materialLabel, reason,
+      ...(candidate.source && { source: candidate.source }), ...((top || best) && { contentMatch: true }),
+      ...(pdfPages?.length && { pdfPages }),
+    } };
   }).filter(({ relevant }) => relevant)
     .sort((first, second) => second.priority - first.priority
       || (first.direct ? 0 : second.score - first.score) || first.index - second.index)

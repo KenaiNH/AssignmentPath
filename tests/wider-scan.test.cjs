@@ -21,7 +21,7 @@ const file = (id, fields = {}) => ({ id, filename: `Lecture ${id}.pdf`, "content
 const responseJson = (url, data, status = 200, link) => ({ url: url.href, ok: status === 200, status,
   headers: new Headers({ "content-type": "application/json", ...(link && { link }) }), text: async () => JSON.stringify(data) });
 
-function simulateWiderScan({ list, beforeDownload, afterIndex } = {}) {
+function simulateWiderScan({ list, beforeDownload, afterIndex, courseMaterials = [], score } = {}) {
   let saved = { links: normalLinks, scannedAt: 100, coverage: "limited", rankingVersion: "fixture" };
   let user = "1";
   let claim;
@@ -29,6 +29,7 @@ function simulateWiderScan({ list, beforeDownload, afterIndex } = {}) {
   const downloads = [];
   const listings = [];
   const commits = [];
+  const actions = [];
   const renders = [];
   const runtime = {
     id: "assignmentpath-test",
@@ -36,6 +37,7 @@ function simulateWiderScan({ list, beforeDownload, afterIndex } = {}) {
     async sendMessage(message) {
       const { action, token, result, source, data, extraction, target } = message;
       if (message.type !== "canvas-results") return;
+      actions.push(action);
       function respond(value) { return { ok: true, result: value }; }
       assert.equal(target.userId, "1");
       switch (action) {
@@ -60,6 +62,8 @@ function simulateWiderScan({ list, beforeDownload, afterIndex } = {}) {
           afterIndex?.(source.id, (id) => { user = id; });
           return respond(undefined);
         case "material-release": return respond(undefined);
+        case "course-index": return respond({ materials: courseMaterials, limited: false });
+        case "score-indexed-semantic": return respond(score(message));
         case "extract-document": {
           const id = Buffer.from(data, "base64").toString().split("\n").at(-1);
           return respond(id === "51" ? {
@@ -76,7 +80,7 @@ function simulateWiderScan({ list, beforeDownload, afterIndex } = {}) {
   };
   const flow = runInNewContext(`${scripts}\n({
     reset: (panel) => { currentPanel = { path: location.pathname, panel, controller: new AbortController() }; },
-    run: (action) => runCanvasResults(currentPanel, action), cancel: () => cancelWiderCanvasSearch(currentPanel),
+    run: (action, query) => runCanvasResults(currentPanel, action, query), cancel: () => cancelWiderCanvasSearch(currentPanel),
     normalize: normalizeResults,
   });`, {
     URL, URLSearchParams, AbortController, setTimeout, clearTimeout, performance, btoa, TextEncoder, TextDecoder,
@@ -107,7 +111,7 @@ function simulateWiderScan({ list, beforeDownload, afterIndex } = {}) {
     flow.reset({ heading: { focus() {} }, render: (state, details) => renders.push({ state, details }) });
     return flow.run("open");
   }
-  return { ...flow, reopen, downloads, listings, commits, lastRender: () => renders.at(-1), saved: () => saved };
+  return { ...flow, reopen, downloads, listings, commits, actions, lastRender: () => renders.at(-1), saved: () => saved };
 }
 
 test("wider search finishes the current Files page and finds page 35 of an older generic lecture", async () => {
@@ -137,15 +141,73 @@ test("wider search finishes the current Files page and finds page 35 of an older
   assert.deepEqual(scan.downloads, ["31", "32", "33", "34", "35", "51"]);
   assert.deepEqual(Array.from(scan.saved().links, ({ id }) => id), ["4", "5", "51"]);
   assert.match(scan.saved().links.at(-1).reason, /PDF page 35 matches “database joins”/);
+  assert.equal(scan.lastRender().details.links.at(-1).href, `${origin}/courses/21/files/51`);
+  assert.equal(scan.lastRender().details.links.at(-1).pdfPages[0].fileId, "51");
   assert.match(scan.lastRender().details.scanGroups.at(-1).lines[1], /2 inspected, 1 with no extractable text, 73 skipped/);
   assert.match(scan.lastRender().details.searchFeedback, /end of the course Files listing/);
   assert.equal(scan.lastRender().details.canSearchMore, false);
 
   await scan.reopen();
+  assert.equal(scan.lastRender().details.links.at(-1).pdfPages[0].page, 35);
   assert.match(scan.lastRender().details.scanGroups.at(-1).lines[1], /73 skipped/);
   await scan.run("wider");
   assert.deepEqual(scan.downloads, ["31", "32", "33", "34", "35", "51"]);
   assert.deepEqual(Array.from(scan.saved().links, ({ id }) => id), ["4", "5", "51"]);
+});
+
+test("a phrase or acronym reranks indexed types without downloading files or modifying saved results", async () => {
+  const scan = simulateWiderScan({ courseMaterials: [
+    { link: { type: "file", id: "55", label: "Lecture archive" }, format: "pdf",
+      extraction: { segments: [{ page: 35, text: "False positive rate" }] } },
+    { link: { type: "file", id: "56", label: "Week 3" }, format: "pptx",
+      extraction: { segments: [{ slide: 12, text: "False positive rate" }] } },
+    { link: { type: "page", id: "terminology", label: "Terminology" }, format: "page",
+      extraction: { segments: [{ text: "Central processing unit and OS scheduling" }] } },
+  ] });
+  const previous = scan.saved();
+  await scan.reopen();
+  await scan.run("refine", "FPR");
+  const results = scan.lastRender().details;
+  assert.deepEqual(Array.from(results.links, ({ label }) => label), ["Lecture archive", "Week 3"]);
+  assert.equal(results.links[0].pdfPages[0].page, 35);
+  assert.equal(results.links[1].pdfPages.length, 0);
+  assert.match(results.links[1].reason, /Slide 12/);
+  await scan.run("refine", "OS");
+  assert.match(scan.lastRender().details.links[0].href, /\/pages\/terminology$/);
+  await scan.run("reset-query");
+  assert.deepEqual(Array.from(scan.lastRender().details.links, ({ label }) => label), normalLinks.map(({ label }) => label));
+  assert.deepEqual(scan.actions, ["open", "course-index"]);
+  assert.deepEqual(scan.downloads, []);
+  assert.deepEqual(scan.listings, []);
+  assert.equal(scan.saved(), previous);
+});
+
+test("weak results offer the optional model and keyword search restores the saved ranking", async () => {
+  let calls = 0;
+  const scan = simulateWiderScan({ courseMaterials: [{
+    link: { type: "file", id: "55", label: "Reading" }, format: "pdf",
+    extraction: { segments: [{ page: 35, text: "Combining relational tables" }] },
+  }], score({ query, sections }) {
+    calls += 1;
+    assert.equal(query, "Database joins");
+    assert.deepEqual(Array.from(sections), ["Combining relational tables"]);
+    return { scores: [0.94] };
+  } });
+  await scan.reopen();
+  const previous = scan.saved();
+  assert.equal(scan.lastRender().details.canTrySimilar, true);
+  assert.equal(calls, 0);
+  await scan.run("similar");
+  const hybrid = scan.lastRender().details;
+  assert.equal(hybrid.semanticActive, true);
+  assert.match(hybrid.links.find(({ label }) => label === "Reading").reason, /PDF page 35 covers related content/);
+  await scan.run("keyword");
+  assert.equal(scan.lastRender().details.semanticActive, undefined);
+  assert.deepEqual(Array.from(scan.lastRender().details.links, ({ label }) => label), normalLinks.map(({ label }) => label));
+  assert.equal(calls, 1);
+  assert.equal(scan.saved(), previous);
+  assert.deepEqual(scan.listings, []);
+  assert.deepEqual(scan.downloads, []);
 });
 
 test("invalid pagination and an unavailable Files listing leave the saved scan intact", async () => {

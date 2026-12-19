@@ -40,11 +40,11 @@ function openResultsDatabase() {
   });
 }
 
-async function updateCacheStores(stores, update) {
+async function updateCacheStores(stores, update, mode = "readwrite") {
   const database = await openResultsDatabase();
   try {
     return await new Promise((resolve, reject) => {
-      const transaction = database.transaction(stores, "readwrite", { durability: "strict" });
+      const transaction = database.transaction(stores, mode, mode === "readwrite" ? { durability: "strict" } : undefined);
       let failure;
       function abort(error) {
         failure = error;
@@ -110,7 +110,10 @@ function normalizeResults(target, result) {
       throw new Error("Invalid material link.");
     }
     const { type, id, label, reason } = link;
-    return { type, id, label, reason };
+    const pdfPages = type === "file" ? materialPdfPages(link.pdfPages) : [];
+    return { type, id, label, reason, ...(pdfPages.length && { pdfPages }),
+      ...(canvasMaterialSources.includes(link.source) && { source: link.source }),
+      ...(link.contentMatch === true && { contentMatch: true }) };
   });
   const scan = normalizeScanDetails(result.scan);
   const widerScan = normalizeScanDetails(result.widerScan, true);

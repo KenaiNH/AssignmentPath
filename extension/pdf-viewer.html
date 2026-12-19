@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Canvas PDF · AssignmentPath</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="canvas-routes.js"></script>
+    <script type="module" src="pdf-viewer.mjs"></script>
+  </head>
+  <body class="pdf-viewer">
+    <header class="pdf-toolbar">
+      <h1 id="pdf-title">Canvas PDF</h1>
+      <form id="pdf-navigation" class="pdf-navigation" hidden>
+        <button id="pdf-prev" class="control" type="button">Previous</button>
+        <label for="pdf-number">Page</label>
+        <input id="pdf-number" class="control" type="number" min="1" step="1" required>
+        <span id="pdf-total"></span>
+        <button class="control" type="submit">Go</button>
+        <button id="pdf-next" class="control" type="button">Next</button>
+      </form>
+      <div class="pdf-fallbacks" hidden>
+        <a class="control" id="pdf-canvas">Open in Canvas</a>
+        <a class="control" id="pdf-download">Download PDF</a>
+      </div>
+    </header>
+    <main class="pdf-document" aria-label="PDF document" tabindex="0">
+      <p id="pdf-status" class="panel-message" role="status">Opening the PDF…</p>
+      <div id="pdf-pages"></div>
+    </main>
+  </body>
+</html>

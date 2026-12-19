@@ -104,6 +104,7 @@ async function resolveHostedMaterialDownload(target, candidate, signal) {
 
 async function canvasMaterialVersion(candidate, format) {
   const { type, id, metadata } = candidate;
+  const link = { type, id, label: candidate.label };
   if (type === "page" && metadata.pageId && typeof metadata.body === "string") {
     let version = metadata.updatedAt;
     if (typeof version !== "string" || !Number.isFinite(Date.parse(version))) {
@@ -111,11 +112,11 @@ async function canvasMaterialVersion(candidate, format) {
       const hash = await crypto.subtle.digest("SHA-256", bytes);
       version = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
     }
-    return { type, id: metadata.pageId, format, version };
+    return { type, id: metadata.pageId, format, version, link };
   }
   if (type === "file" && Number.isFinite(Date.parse(metadata.updatedAt)) && Number.isSafeInteger(Number(metadata.size))
     && metadata.size != null && Number(metadata.size) > 0) {
-    return { type, id, format, version: `${metadata.updatedAt}:${metadata.size}` };
+    return { type, id, format, version: `${metadata.updatedAt}:${metadata.size}`, link };
   }
   return null;
 }

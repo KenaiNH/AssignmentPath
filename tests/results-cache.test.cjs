@@ -4,7 +4,7 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 
-const scripts = ["canvas-routes.js", "material-links.js", "results-cache.js"]
+const scripts = ["canvas-routes.js", "material-links.js", "material-limits.js", "results-cache.js"]
   .map((file) => readFileSync(join(__dirname, "..", "extension", file), "utf8"))
   .join("\n");
 const { verifiedResultsTarget, materialPath, normalizeResults } = runInNewContext(
@@ -60,7 +60,8 @@ function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, ex
   }
   const runtime = {
     id: "test-extension",
-    onMessage: { addListener() {} },
+    getURL: (path) => `chrome-extension://test-extension/${path}`,
+    onMessage: { addListener: (listener) => events.set("runtime-message", listener) },
     sendMessage(message) {
       if (message.type === "canvas-click" && sendClick) return sendClick(message);
       if (message.type !== "canvas-results") return Promise.resolve();
@@ -71,6 +72,8 @@ function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, ex
   const flow = runInNewContext(`${scripts}\n${content}\n({
     run: (action) => runCanvasResults(currentPanel, action),
     setPanel: (request) => { currentPanel = request; },
+    mountWith: (mount) => { mountCanvasPanel = mount; },
+    close: closeCanvasPanel,
     stopped: () => canvasListeners.signal.aborted,
   });`, {
     URL, AbortController, setTimeout, clearTimeout, performance,
@@ -97,11 +100,61 @@ function mockCanvasResultsFlow({ verifyTarget, sendMessage, discover, userId, ex
   const controller = new AbortController();
   flow.setPanel({
     path, controller, host: { remove() { removed = true; } },
-    panel: { render: (state, details) => renders.push({ state, details }) },
+    panel: { heading: { focus() {} }, render: (state, details) => renders.push({ state, details }) },
   });
   const click = () => events.get("click")({ isTrusted: true, button: 0, composedPath: () => [new TestAnchor()] });
-  return { ...flow, calls, renders, click, runtime, signal: controller.signal, removed: () => removed };
+  const toolbar = (sender) => {
+    let response;
+    events.get("runtime-message")({ type: "canvas-overview-toolbar" }, sender, (result) => { response = result; });
+    return response;
+  };
+  return { ...flow, calls, renders, click, toolbar, runtime, signal: controller.signal, removed: () => removed };
 }
+
+test("the trusted extension toolbar can reopen a closed assignment panel", async () => {
+  const saved = { links: [], scannedAt: 100, coverage: "complete", rankingVersion: "test-1" };
+  const flow = mockCanvasResultsFlow({ verifyTarget: () => target, sendMessage: () => ({ ok: true, result: { result: saved } }) });
+  const toolbar = { id: flow.runtime.id, url: flow.runtime.getURL("popup.html") };
+  flow.close();
+  let reopened;
+  flow.mountWith((request) => {
+    request.panel = { heading: { focus() {} }, render: (state, details) => flow.renders.push({ state, details }) };
+    reopened = flow.run("open");
+    return reopened;
+  });
+  assert.equal(flow.toolbar({ ...toolbar, url: target.origin }), undefined);
+  assert.equal(flow.toolbar({ ...toolbar, id: "another-extension" }), undefined);
+  assert.equal(flow.toolbar(toolbar), true);
+  await reopened;
+  assert.equal(flow.renders.at(-1).state, "empty");
+  assert.equal(flow.renders.at(-1).details.scannedAt, 100);
+});
+
+test("the popup opens the assignment panel in the active tab and keeps unsupported tabs in the popup", async () => {
+  const popup = readFileSync(join(__dirname, "..", "extension", "popup.js"), "utf8");
+  for (const accepted of [true, false]) {
+    let click;
+    let closed = false;
+    const button = { addEventListener(_event, handler) { click = handler; } };
+    const status = { hidden: true };
+    runInNewContext(popup, {
+      document: { querySelector: (query) => query === ".open-materials" ? button : status },
+      window: { close() { closed = true; } },
+      chrome: { tabs: {
+        query: async () => [{ id: 42 }],
+        async sendMessage(tabId, message, options) {
+          assert.equal(tabId, 42);
+          assert.equal(message.type, "canvas-overview-toolbar");
+          assert.equal(options.frameId, 0);
+          return accepted;
+        },
+      } },
+    });
+    await click();
+    assert.equal(closed, accepted);
+    assert.equal(status.hidden, accepted);
+  }
+});
 
 test("a content script left open during an extension reload handles a synchronous messaging error", () => {
   const flow = mockCanvasResultsFlow({

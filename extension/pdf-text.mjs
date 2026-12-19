@@ -1,7 +1,7 @@
-import { AnnotationMode, getDocument, PDFWorker } from "./vendor/pdfjs/pdf.min.mjs";
+import { AnnotationMode } from "./vendor/pdfjs/pdf.min.mjs";
+import { openLocalPdf } from "./local-pdf.mjs";
 import { lectureLocations } from "./lecture-locations.mjs";
 import { maxOcrImageSide, recoverLectureOcr } from "./local-ocr.mjs";
-const assets = new URL("./vendor/pdfjs/", import.meta.url);
 const pdfTextTimeoutMs = 4500;
 
 async function readPageText(pdf, number, limit) {
@@ -56,21 +56,7 @@ async function renderOcrPage(pdf, number, signal) {
 }
 
 export async function extractLocalPdf(bytes, { pageLimit, textLimit, ocr = false }) {
-  const port = new Worker(new URL("pdf.worker.min.mjs", assets), { type: "module" });
-  const worker = new PDFWorker({ port });
-  const task = getDocument({
-    data: bytes,
-    worker,
-    cMapUrl: new URL("cmaps/", assets).href,
-    cMapPacked: true,
-    standardFontDataUrl: new URL("standard_fonts/", assets).href,
-    useWorkerFetch: false,
-    useWasm: false,
-    isEvalSupported: false,
-    disableFontFace: true,
-    stopAtErrors: true,
-    verbosity: 0,
-  });
+  const { task, close } = openLocalPdf(bytes);
   let timer;
   let pdf;
   let stopped = false;
@@ -116,8 +102,6 @@ export async function extractLocalPdf(bytes, { pageLimit, textLimit, ocr = false
   } finally {
     clearTimeout(timer);
     // Stop the underlying parse even if the document never reaches a valid page.
-    void task.destroy().catch(() => {});
-    worker.destroy();
-    port.terminate();
+    close();
   }
 }

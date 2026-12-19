@@ -1,4 +1,4 @@
-function createMaterialsPanel(resourceUrl) {
+function createMaterialsPanel(resourceUrl, openPdfPage) {
   const element = document.createElement("div");
   element.className = "panel-root";
   element.innerHTML = `
@@ -14,6 +14,15 @@ function createMaterialsPanel(resourceUrl) {
         <li><span></span></li>
       </ul>
       <p class="panel-message" hidden></p>
+      <form class="refine-search" hidden>
+        <label for="materials-query">Search indexed materials</label>
+        <div class="refine-controls">
+          <input class="control" id="materials-query" type="search" maxlength="160" placeholder="Phrase or acronym" autocomplete="off">
+          <button class="control" type="submit">Search</button>
+        </div>
+        <button class="control reset-query" type="button" hidden>Clear search</button>
+      </form>
+      <p class="panel-message search-mode" hidden></p>
       <ul class="material-links" hidden></ul>
       <p class="panel-message scan-date" hidden>Scanned <time></time></p>
       <p class="panel-message wider-feedback" hidden></p>
@@ -33,6 +42,8 @@ function createMaterialsPanel(resourceUrl) {
         <button class="control search-more" type="button" hidden>Search more course files</button>
         <button class="control cancel-search" type="button" hidden>Cancel wider search</button>
         <button class="control refresh-materials" type="button">Refresh materials</button>
+        <button class="control similar-materials" type="button" hidden>Find similar concepts</button>
+        <button class="control keyword-materials" type="button" hidden>Use keyword search</button>
         <button class="control compare-materials" type="button" hidden>Compare local model</button>
         <button class="control clear-course-results" type="button">Clear saved course results</button>
       </div>
@@ -44,6 +55,7 @@ function createMaterialsPanel(resourceUrl) {
           <span class="material-text"><span class="material-label"></span><small hidden></small></span>
           <img data-icon="arrow" width="14" height="14" alt="">
         </a>
+        <div class="pdf-pages" hidden></div>
       </li>
     </template>`;
 
@@ -53,6 +65,11 @@ function createMaterialsPanel(resourceUrl) {
   const skeletons = element.querySelector(".skeletons");
   const message = element.querySelector(".panel-message");
   const materialsList = element.querySelector(".material-links");
+  const refine = element.querySelector(".refine-search");
+  const query = refine.querySelector("input");
+  const submitQuery = refine.querySelector("button[type='submit']");
+  const resetQuery = refine.querySelector(".reset-query");
+  const searchMode = element.querySelector(".search-mode");
   const template = element.querySelector("template");
   const announcement = element.querySelector("[role='status']");
   const scanDate = element.querySelector(".scan-date");
@@ -62,6 +79,8 @@ function createMaterialsPanel(resourceUrl) {
   const cancelSearch = actions.querySelector(".cancel-search");
   const refresh = actions.querySelector(".refresh-materials");
   const compare = actions.querySelector(".compare-materials");
+  const similar = actions.querySelector(".similar-materials");
+  const keyword = actions.querySelector(".keyword-materials");
   const clear = actions.querySelector(".clear-course-results");
   const comparisonDetails = panel.querySelector(".ranking-comparison");
   const comparisonTiming = comparisonDetails.querySelector(".comparison-timing");
@@ -93,6 +112,7 @@ function createMaterialsPanel(resourceUrl) {
     links = [], status = "", scannedAt, canRefresh = false, canClear = false, canCompare = false,
     comparison, refreshLabel = "Refresh materials", canSearchMore = false, searchLabel = "Search more course files",
     searching = "", canCancelSearch = false, searchFeedback = "", scanGroups = [],
+    canRefine = false, canTrySimilar = false, semanticActive = false, activeQuery = "", viewStatus = "",
   } = {}) {
     const loading = state === "loading";
     panel.hidden = state === "idle";
@@ -112,6 +132,19 @@ function createMaterialsPanel(resourceUrl) {
       reason.textContent = material.reason ?? "";
       reason.hidden = !material.reason;
       if (material.reason) link.setAttribute("aria-description", material.reason);
+      const pageLinks = row.querySelector(".pdf-pages");
+      for (const { page, fileId } of openPdfPage ? material.pdfPages ?? [] : []) {
+        const jump = document.createElement("button");
+        jump.type = "button";
+        jump.className = "control";
+        jump.textContent = `Page ${page}`;
+        jump.setAttribute("aria-label", `Open PDF page ${page} of ${material.label} (opens in a new tab)`);
+        jump.addEventListener("click", (event) => {
+          if (event.isTrusted) openPdfPage({ fileId, page });
+        });
+        pageLinks.append(jump);
+      }
+      pageLinks.hidden = !pageLinks.childElementCount;
       setIcon(row.querySelector("[data-icon]"));
       materialsList.append(row);
     }
@@ -132,6 +165,13 @@ function createMaterialsPanel(resourceUrl) {
     }
     feedback.textContent = searching || searchFeedback;
     feedback.hidden = !feedback.textContent;
+    refine.hidden = !canRefine;
+    query.disabled = Boolean(searching);
+    submitQuery.disabled = Boolean(searching);
+    resetQuery.hidden = !activeQuery;
+    resetQuery.disabled = Boolean(searching);
+    searchMode.textContent = viewStatus;
+    searchMode.hidden = !viewStatus;
     scanDetails.hidden = scanGroups.length === 0;
     scans.replaceChildren();
     for (const { label, lines } of scanGroups) {
@@ -146,7 +186,7 @@ function createMaterialsPanel(resourceUrl) {
       scans.append(title, list);
     }
     const showCancel = Boolean(searching && canCancelSearch);
-    actions.hidden = !canRefresh && !canClear && !canCompare && !canSearchMore && !showCancel;
+    actions.hidden = !canRefresh && !canClear && !canCompare && !canSearchMore && !showCancel && !canTrySimilar && !semanticActive;
     searchMore.hidden = !canSearchMore || Boolean(searching);
     searchMore.textContent = searchLabel;
     cancelSearch.hidden = !showCancel;
@@ -154,10 +194,12 @@ function createMaterialsPanel(resourceUrl) {
     refresh.textContent = refreshLabel;
     clear.hidden = !canClear;
     compare.hidden = !canCompare;
-    for (const button of [refresh, clear, compare]) button.disabled = Boolean(searching);
+    similar.hidden = !canTrySimilar || semanticActive;
+    keyword.hidden = !semanticActive;
+    for (const button of [refresh, clear, compare, similar, keyword]) button.disabled = Boolean(searching);
     announcement.textContent = loading ? loadingStatus.textContent.trim()
-      : searching || searchFeedback || status || (links.length ? `${links.length} related materials found.` : "");
+      : searching || searchFeedback || status || viewStatus || (links.length ? `${links.length} related materials found.` : "");
   }
 
-  return { element, heading, refresh, clear, compare, searchMore, cancelSearch, render, setTheme };
+  return { element, heading, refresh, clear, compare, searchMore, cancelSearch, refine, query, resetQuery, similar, keyword, render, setTheme };
 }

@@ -1,4 +1,9 @@
 const materialLeaseMs = 15000;
+function indexedMaterialLink(link, source, target) {
+  if (!link || link.type !== source.type || (link.type === "file" && link.id !== source.id) || !materialPath(link, target.courseId)
+    || typeof link.label !== "string" || !link.label.trim()) return undefined;
+  return { type: link.type, id: link.id, label: link.label.trim().slice(0, 300) };
+}
 
 async function withMaterialRecord(target, scanToken, source, update) {
   if (!source || !["page", "file"].includes(source.type) || typeof source.id !== "string" || !canvasId(source.id)
@@ -26,6 +31,8 @@ async function withMaterialRecord(target, scanToken, source, update) {
 function beginMaterialExtraction(target, scanToken, source) {
   return withMaterialRecord(target, scanToken, source, (index, saved) => {
     if (saved.extractor === materialExtractorVersions[source.format] && saved.version === source.version && saved.extracted) {
+      const link = indexedMaterialLink(source.link, source, target);
+      if (link && (saved.link?.id !== link.id || saved.link?.label !== link.label)) index.put({ ...saved, link });
       return { extracted: saved.extracted };
     }
     if (saved.claim?.expiresAt > Date.now()) return { busy: true };
@@ -80,9 +87,43 @@ function commitMaterialExtraction(target, scanToken, source, token, extraction) 
     if (!locator && textLength > maxMaterialText) throw new Error("Extracted content exceeds the material index size limit.");
 
     delete saved.claim;
-    index.put({ ...saved, version: source.version, extractor: materialExtractorVersions[source.format],
-      extracted: { segments, truncated: extraction.truncated, ...(coverage && { coverage }) } });
+    const link = indexedMaterialLink(source.link, source, target) ?? saved.link;
+    index.put({ ...saved, version: source.version, format: source.format, extractor: materialExtractorVersions[source.format],
+      ...(link && { link }), extracted: { segments, truncated: extraction.truncated, ...(coverage && { coverage }) } });
   });
+}
+
+async function readCourseMaterialIndex(target) {
+  const scope = [target.origin, target.userId, target.courseId];
+  const range = IDBKeyRange.bound(scope, [...scope, []]);
+  return updateCacheStores([resultsStore, materialIndexStore], (transaction, finish, abort) => {
+    const saved = transaction.objectStore(resultsStore).get(resultsKey(target));
+    const request = transaction.objectStore(materialIndexStore).openCursor(range);
+    const materials = [];
+    let visited = 0;
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return finish({ materials, limited: false });
+      if (materials.length === maxCourseSearchMaterials || visited >= maxCourseSearchMaterials * 4) {
+        return finish({ materials, limited: true });
+      }
+      try {
+        visited += 1;
+        const entry = cursor.value;
+        // Earlier index entries may lack a link. A saved file result still supplies a stable label.
+        const fallback = entry.type === "file" && saved.result?.links?.find(({ type, id }) => type === "file" && id === entry.id);
+        const link = indexedMaterialLink(entry.link ?? fallback, entry, target);
+        const format = entry.format ?? Object.keys(materialExtractorVersions)
+          .find((candidate) => materialExtractorVersions[candidate] === entry.extractor);
+        if (link && format && entry.extractor === materialExtractorVersions[format] && entry.extracted?.segments?.length) {
+          materials.push({ link, format, extraction: entry.extracted });
+        }
+        cursor.continue();
+      } catch (error) {
+        abort(error);
+      }
+    };
+  }, "readonly");
 }
 
 function releaseMaterialExtraction(target, scanToken, source, token) {
