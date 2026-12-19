@@ -82,6 +82,8 @@ async function parseHostedCanvasDocument(origin, format, value) {
     return { retryStatus: response.status };
   }
   const bytes = await readMaterialFileBytes(response, download.endpoint, format);
+  if (bytes === oversizedCanvasMaterial) return { oversized: true };
+  if (bytes === unavailableCanvasMaterial) return { unavailable: true };
   return bytes ? { extracted: await parseCanvasDocument(format, encodeCanvasMaterial(bytes)) } : {};
 }
 

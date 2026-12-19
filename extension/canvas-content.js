@@ -40,7 +40,51 @@ function handleCanvasRuntimeError(error) {
   return !canvasRuntimeAvailable();
 }
 
-function renderCanvasResults(request, status, result = request.comparison?.result ?? request.result) {
+function summarizeCanvasScan(fileOutcomes = new Map(), lectureCoverage = new Map()) {
+  const files = Object.fromEntries(materialScanOutcomes.map((outcome) => [outcome, 0]));
+  for (const outcome of fileOutcomes.values()) files[outcome] += 1;
+  const pageCounts = () => ({ checked: 0, noText: 0, skipped: 0, hidden: 0, sampledOut: 0, timedOut: 0 });
+  const pdf = pageCounts();
+  const slides = pageCounts();
+  for (const { inspected, total, hidden = 0, noText, unit, timedOut } of lectureCoverage.values()) {
+    const counts = unit === "PDF page" ? pdf : slides;
+    const skipped = Math.max(0, total - inspected);
+    const sampledOut = Math.min(skipped, Math.max(0, total - maxLectureLocations));
+    counts.checked += inspected - hidden;
+    counts.noText += noText.length;
+    counts.skipped += skipped;
+    counts.sampledOut += sampledOut;
+    if (timedOut) counts.timedOut += skipped - sampledOut;
+    counts.hidden += hidden;
+  }
+  return { files, pdf, slides };
+}
+
+function canvasScanLines(scan) {
+  const { files, pdf, slides } = scan;
+  const total = Object.values(files).reduce((sum, count) => sum + count, 0);
+  const fileLabels = { read: "read", deferred: "left for later", oversized: "over the size limit",
+    unavailable: "unavailable", unsupported: "unsupported format", failed: "could not be read" };
+  const outcomes = materialScanOutcomes.filter((key) => files[key]).map((key) => `${files[key]} ${fileLabels[key]}`);
+  const lines = [total ? `${total} ${total === 1 ? "file" : "files"} considered. ${outcomes.join(", ")}.` : "No files considered."];
+  for (const [label, { checked, noText, skipped, hidden, sampledOut, timedOut }] of [["PDF pages", pdf], ["Slides", slides]]) {
+    if (!checked && !skipped && !hidden) continue;
+    const reasons = [];
+    if (sampledOut) reasons.push(`${sampledOut} outside the sample`);
+    if (timedOut) reasons.push(`${timedOut} due to the time limit`);
+    const skippedDetail = reasons.length ? ` (${reasons.join(", ")})` : "";
+    lines.push(`${label} · ${checked} inspected, ${noText} with no extractable text, ${skipped} skipped${skippedDetail}${hidden ? `, ${hidden} hidden` : ""}.`);
+  }
+  if (scan.modulesUnavailable) lines.push("Some Modules listings were unavailable.");
+  if (scan.filesUnavailable) lines.push("Canvas did not provide a course Files listing.");
+  if (scan.discoveryLimited) lines.push("More course materials may exist outside the initial search.");
+  if (scan.state === "more") lines.push("More course files are available to check.");
+  if (scan.state === "end") lines.push("Reached the end of the course Files listing.");
+  if (scan.state === "limit") lines.push("Reached this search’s limit. More course files may exist.");
+  return lines;
+}
+
+function renderCanvasResults(request, status, result = request.comparison?.result ?? request.result, searching = "") {
   const { panel, target } = request;
   const materials = Array.isArray(result?.links) ? result.links : [];
   const links = [];
@@ -59,6 +103,11 @@ function renderCanvasResults(request, status, result = request.comparison?.resul
   const coverageMessage = result?.coverage === "limited"
     ? "Some materials may be missing or ranked using their titles and module context." : "";
   const scannedAt = request.result?.scannedAt;
+  const scanGroups = [];
+  if (result?.scan) scanGroups.push({ label: "Initial scan", lines: canvasScanLines(result.scan) });
+  else if (request.result) scanGroups.push({ label: "Initial scan", lines: ["Refresh materials to see details for the initial scan."] });
+  if (result?.widerScan) scanGroups.push({ label: "Latest wider search", lines: canvasScanLines(result.widerScan) });
+  if (request.scanAttempt) scanGroups.push({ label: "Interrupted scan", lines: canvasScanLines(request.scanAttempt) });
   panel.render(state, {
     links,
     status: errorMessage || coverageMessage || (links.length ? "" : "No related materials could be found."),
@@ -66,6 +115,12 @@ function renderCanvasResults(request, status, result = request.comparison?.resul
     canRefresh: true,
     canClear: Boolean(request.result),
     canCompare: true,
+    canSearchMore: !request.widerProgress || widerCourseFilesStatus(request.widerProgress) === "more",
+    searchLabel: request.widerProgress ? "Continue searching course files" : "Search more course files",
+    searching,
+    canCancelSearch: request.canCancelWider,
+    scanGroups,
+    searchFeedback: request.widerFeedback,
     comparison: request.comparison?.report,
     refreshLabel: errorMessage ? "Retry materials scan" : "Refresh materials",
   });
@@ -152,7 +207,7 @@ async function openOrDiscoverMaterials(request, target, overview, action, scanSt
   let committed = false;
   try {
     signal.throwIfAborted();
-    const { result, incomplete, candidates } = await discoverCanvasMaterials(target, overview, signal);
+    const { result, incomplete, candidates = [], discovery, excludedFiles } = await discoverCanvasMaterials(target, overview, signal);
     await requireCanvasScanUser(target, signal);
     signal.throwIfAborted();
     if (!isCurrentCanvasPanel(request)) return;
@@ -160,17 +215,24 @@ async function openOrDiscoverMaterials(request, target, overview, action, scanSt
     if (incomplete) {
       const status = request.result ? "Discovery was interrupted. Showing the previous scan."
         : "Discovery was interrupted. Some materials may be missing.";
+      const scan = { ...summarizeCanvasScan(new Map(candidates.filter(({ type }) => type === "file")
+        .map(({ id }) => [id, "deferred"]))), discoveryLimited: true, modulesUnavailable: discovery?.modulesUnavailable,
+        filesUnavailable: discovery?.filesUnavailable };
+      request.scanAttempt = scan;
       request.partial = request.result ? undefined : { result, status };
       renderCanvasResults(request, status, request.result ?? result);
       return;
     }
-    const { texts, lectureCoverage, limited, interrupted } = await extractCanvasMaterials(target, candidates, claim.token, signal);
+    const { texts, lectureCoverage, fileOutcomes, limited, interrupted } = await extractCanvasMaterials(target, candidates, claim.token, signal);
+    const scan = { ...summarizeCanvasScan(fileOutcomes, lectureCoverage), discoveryLimited: discovery?.limited,
+      modulesUnavailable: discovery?.modulesUnavailable, filesUnavailable: discovery?.filesUnavailable };
     const ranked = {
       ...result,
       links: rankCanvasMaterials(overview, candidates, texts, lectureCoverage),
       scannedAt: Date.now(),
       coverage: limited ? "limited" : result.coverage,
       rankingVersion: canvasRankingVersion,
+      scan,
     };
     await requireCanvasScanUser(target, signal);
     signal.throwIfAborted();
@@ -178,6 +240,7 @@ async function openOrDiscoverMaterials(request, target, overview, action, scanSt
     if (interrupted) {
       const status = request.result ? "Text extraction was interrupted. Showing the previous scan."
         : "Text extraction was interrupted. Some materials were ranked using titles and module context.";
+      if (request.result) request.scanAttempt = scan;
       request.partial = request.result ? undefined : { result: ranked, status };
       renderCanvasResults(request, status, request.result ?? ranked);
       return;
@@ -185,11 +248,97 @@ async function openOrDiscoverMaterials(request, target, overview, action, scanSt
     const comparisonStatus = comparing
       ? await compareCanvasRankings(request, target, overview, claim, ranked, candidates, texts, lectureCoverage, scanStarted)
       : undefined;
-    request.result = await messageResultsCache(target, "commit", { token: claim.token, result: ranked });
-    committed = true;
+    if (comparing && request.result?.widerScan) {
+      if (request.comparison) request.comparison.result = request.result;
+    } else {
+      request.result = await messageResultsCache(target, "commit", { token: claim.token, result: ranked });
+      request.widerProgress = undefined;
+      request.initialFiles = new Set(excludedFiles);
+      for (const [id, outcome] of fileOutcomes ?? []) {
+        if (outcome === "read") request.initialFiles.add(id);
+      }
+      committed = true;
+    }
     if (isCurrentCanvasPanel(request)) renderCanvasResults(request, comparisonStatus);
   } finally {
     if (!committed) await messageResultsCache(target, "release", { token: claim.token }).catch(() => {});
+  }
+}
+
+async function searchWiderCanvasMaterials(request, target, overview) {
+  const { signal } = request.controller;
+  const { token, result: previous, busy } = await messageResultsCache(target, "refresh");
+  if (previous?.scannedAt !== request.result?.scannedAt) {
+    request.widerProgress = undefined;
+    request.initialFiles = undefined;
+  }
+  request.result = previous;
+  if (!token) {
+    signal.throwIfAborted();
+    if (isCurrentCanvasPanel(request)) renderCanvasResults(request, busy ? "A materials scan is already running in another tab." : undefined);
+    return;
+  }
+
+  let committed = false;
+  try {
+    signal.throwIfAborted();
+    const links = previous?.links ?? request.partial?.result.links ?? [];
+    const excluded = new Set(request.initialFiles);
+    for (const { type, id } of links) {
+      if (type === "file") excluded.add(id);
+    }
+    const { candidates, fileOutcomes, progress } = await discoverWiderCourseFiles(target, request.widerProgress, excluded, signal);
+    const extraction = await extractCanvasMaterials(target, candidates, token, signal);
+    for (const [id, outcome] of extraction.fileOutcomes) fileOutcomes.set(id, outcome);
+    const scan = summarizeCanvasScan(fileOutcomes, extraction.lectureCoverage);
+    if (extraction.interrupted) {
+      request.scanAttempt = scan;
+      throw new CanvasMaterialDownloadError(undefined, extraction.rateLimited);
+    }
+
+    const deferred = candidates.filter(({ id }) => fileOutcomes.get(id) === "deferred");
+    progress.pending = [...deferred, ...progress.pending];
+    const matches = rankCanvasMaterials(overview, candidates, extraction.texts, extraction.lectureCoverage);
+    const added = matches.filter(({ id }) => !excluded.has(id));
+    const { target: verified } = await verifyCanvasOverview(location.href, signal);
+    requireSameCanvasTarget(target, verified);
+    signal.throwIfAborted();
+    if (!isCurrentCanvasPanel(request)) return;
+
+    request.canCancelWider = false;
+    renderCanvasResults(request, undefined, previous, "Saving the latest wider search…");
+    const state = widerCourseFilesStatus(progress);
+    const result = {
+      ...previous, links: [...links, ...added], scannedAt: Date.now(), rankingVersion: canvasRankingVersion,
+      coverage: previous?.coverage ?? "limited", widerScan: { ...scan, state },
+    };
+    request.result = await messageResultsCache(target, "commit", { token, result });
+    committed = true;
+    request.widerProgress = progress;
+    request.partial = undefined;
+    request.widerFeedback = added.length ? `${added.length} more ${added.length === 1 ? "match" : "matches"} found.` : "No new matches in this batch.";
+    if (state === "end") request.widerFeedback += " Reached the end of the course Files listing.";
+    if (state === "limit") request.widerFeedback += " Reached this search’s limit.";
+    if (isCurrentCanvasPanel(request)) renderCanvasResults(request);
+  } finally {
+    if (!committed) await messageResultsCache(target, "release", { token }).catch(() => {});
+  }
+}
+
+function cancelWiderCanvasSearch(request) {
+  if (!request.canCancelWider) return;
+  request.widerCanceled = true;
+  request.controller.abort();
+  request.panel.heading.focus({ preventScroll: true });
+}
+
+function requireSameCanvasTarget(previous, target) {
+  if (previous && previous.userId !== target.userId) {
+    throw new CanvasVerificationError("Your Canvas account changed. Reopen the assignment or quiz.");
+  }
+  if (previous && (previous.origin !== target.origin || previous.courseId !== target.courseId
+    || previous.targetType !== target.targetType || previous.targetId !== target.targetId)) {
+    throw new CanvasVerificationError("This Canvas overview changed. Reopen the assignment or quiz.");
   }
 }
 
@@ -198,6 +347,7 @@ async function runCanvasResults(request, action) {
   request.busy = true;
   const scanStarted = action === "compare" ? performance.now() : undefined;
   request.controller = new AbortController();
+  request.widerCanceled = false;
   let timeout = setTimeout(() => request.controller.abort(), canvasVerificationTimeoutMs);
   let verified = false;
   try {
@@ -205,46 +355,63 @@ async function runCanvasResults(request, action) {
     const { target, overview } = await verifyCanvasOverview(location.href, request.controller.signal);
     clearTimeout(timeout);
     if (!isCurrentCanvasPanel(request)) return;
-    if (request.target && request.target.userId !== target.userId) {
-      throw new CanvasVerificationError("Your Canvas account changed. Reopen the assignment or quiz.");
-    }
-    if (request.target && (request.target.targetType !== target.targetType || request.target.targetId !== target.targetId)) {
-      throw new CanvasVerificationError("This Canvas overview changed. Reopen the assignment or quiz.");
-    }
+    requireSameCanvasTarget(request.target, target);
     request.target = target;
     verified = true;
 
     if (action !== "check") {
-      request.partial = undefined;
+      if (action !== "wider") request.partial = undefined;
       request.comparison = undefined;
+      request.scanAttempt = undefined;
+      request.widerFeedback = undefined;
     }
     if (action === "clear") {
       await messageResultsCache(target, "clear");
       if (!isCurrentCanvasPanel(request)) return;
       request.result = undefined;
+      request.widerProgress = undefined;
+      request.initialFiles = undefined;
       request.panel.render("empty", { status: "Saved results for this course were cleared.", canRefresh: true });
     } else if (action === "check") {
       renderCanvasResults(request, request.partial?.status, request.partial?.result);
     } else {
       timeout = setTimeout(() => request.controller.abort(), canvasDiscoveryTimeoutMs);
-      await openOrDiscoverMaterials(request, target, overview, action, scanStarted);
+      if (action === "wider") {
+        request.canCancelWider = true;
+        renderCanvasResults(request, undefined, request.result ?? request.partial?.result, "Searching more course files…");
+        await searchWiderCanvasMaterials(request, target, overview);
+      } else {
+        await openOrDiscoverMaterials(request, target, overview, action, scanStarted);
+      }
     }
   } catch (error) {
     if (!isCurrentCanvasPanel(request)) return;
     if (handleCanvasRuntimeError(error)) return;
     if (verified && !(error instanceof CanvasVerificationError)) {
-      const message = action === "clear" ? "Could not clear the saved course results."
+      let message = action === "clear" ? "Could not clear the saved course results."
         : request.result ? "Refresh failed. Showing the previous scan." : "Could not finish discovering course materials.";
-      renderCanvasResults(request, message);
+      if (action === "wider") {
+        message = request.widerCanceled ? "Wider search canceled."
+          : request.controller.signal.aborted ? "Wider search reached its time limit."
+            : error instanceof CanvasApiError && [403, 404, 410].includes(error.status) ? "Canvas did not provide the course Files listing."
+              : error.rateLimited || (error instanceof CanvasApiError && error.status === 429) ? "Canvas paused file requests. Try again in a moment."
+                : "Could not finish searching more course files.";
+        if (request.result) message += " Showing saved results.";
+      }
+      renderCanvasResults(request, message, request.result ?? request.partial?.result);
     } else {
       request.result = undefined;
       request.partial = undefined;
       request.comparison = undefined;
+      request.scanAttempt = undefined;
+      request.widerProgress = undefined;
+      request.initialFiles = undefined;
       const status = error instanceof CanvasVerificationError ? error.message : canvasAccessMessage;
       request.panel.render("error", { status });
     }
   } finally {
     clearTimeout(timeout);
+    request.canCancelWider = false;
     request.busy = false;
     if (request.recheckOnFinish) {
       request.recheckOnFinish = false;
@@ -286,13 +453,17 @@ async function mountCanvasPanel(request) {
   request.host = host;
   request.panel = panel;
   content.after(host);
-  for (const [button, action] of [[panel.refresh, "refresh"], [panel.clear, "clear"], [panel.compare, "compare"]]) {
+  for (const [button, action] of [[panel.refresh, "refresh"], [panel.clear, "clear"], [panel.compare, "compare"],
+    [panel.searchMore, "wider"]]) {
     button.addEventListener("click", (event) => {
       if (!event.isTrusted) return;
       panel.heading.focus({ preventScroll: true });
       void runCanvasResults(request, action);
     });
   }
+  panel.cancelSearch.addEventListener("click", (event) => {
+    if (event.isTrusted) cancelWiderCanvasSearch(request);
+  });
   void runCanvasResults(request, "open");
   panel.heading.focus({ preventScroll: true });
 }

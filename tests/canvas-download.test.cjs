@@ -79,7 +79,7 @@ test("Canvas delivery accepts a PowerPoint over five MiB without cookies or refe
 
 test("Canvas delivery still enforces the PowerPoint stream limit", async () => {
   const { parse, requests } = mockOfficeDownload(delivery, 10 * 1024 * 1024 + 1);
-  assert.deepEqual({ ...await parse(origin, "pptx", cdn + file) }, {});
+  assert.deepEqual({ ...await parse(origin, "pptx", cdn + file) }, { oversized: true });
   assert.deepEqual(requests, [cdn + file, delivery]);
 });
 

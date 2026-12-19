@@ -190,27 +190,32 @@ h1, h2, p, ul {
   line-height: 20px;
 }
 
-.ranking-comparison {
+.ranking-comparison, .scan-details {
   color: var(--heading);
   font-size: 13px;
   line-height: 19px;
 }
 
-.ranking-comparison summary {
+.ranking-comparison summary, .scan-details summary {
   cursor: pointer;
 }
 
-.ranking-comparison h3 {
+.ranking-comparison h3, .scan-details h3 {
   margin: 8px 0 0;
   font-size: 13px;
 }
 
-.ranking-comparison p, .ranking-comparison ol {
+.ranking-comparison p, .ranking-comparison ol, .scan-details ul {
   margin: 4px 0;
 }
 
-.ranking-comparison ol {
+.ranking-comparison ol, .scan-details ul {
   padding-inline-start: 21px;
+}
+
+.control:disabled {
+  cursor: default;
+  opacity: 0.6;
 }
 
 .spinner {

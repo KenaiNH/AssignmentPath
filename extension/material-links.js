@@ -1,3 +1,6 @@
+const materialScanOutcomes = ["read", "deferred", "oversized", "unavailable", "unsupported", "failed"];
+const widerScanStates = ["more", "end", "limit"];
+
 function materialPath(material, courseId) {
   if (!material || typeof material.id !== "string") return null;
   const { type, id } = material;

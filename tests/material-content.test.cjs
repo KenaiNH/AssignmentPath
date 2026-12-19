@@ -11,7 +11,7 @@ const target = { origin: "https://example.instructure.com", userId: "1", courseI
 const signal = new AbortController().signal;
 
 function loadPipeline(extra = {}) {
-  return runInNewContext(`${scripts}\n({ canvasMaterialDownloadUrl, readCanvasMaterialFile, rankCanvasMaterials, pilotRankScore, extractCanvasMaterials, materialExtractionOrder, maxMaterialDownloadBytes });`, {
+  return runInNewContext(`${scripts}\n({ canvasMaterialDownloadUrl, readCanvasMaterialFile, rankCanvasMaterials, pilotRankScore, extractCanvasMaterials, materialExtractionOrder, maxMaterialDownloadBytes, oversizedCanvasMaterial });`, {
     URL, crypto, TextEncoder, TextDecoder, AbortController, btoa, setTimeout, clearTimeout, ...extra,
   });
 }
@@ -197,7 +197,7 @@ test("PDF reads accept only bounded, same-origin downloads for the requested fil
   const bytes = new TextEncoder().encode("%PDF-1.4\ntest");
   let requests = 0;
   let cancelled = false;
-  const { canvasMaterialDownloadUrl, readCanvasMaterialFile, maxMaterialDownloadBytes } = loadPipeline({ fetch: async (url, options) => {
+  const { canvasMaterialDownloadUrl, readCanvasMaterialFile, maxMaterialDownloadBytes, oversizedCanvasMaterial } = loadPipeline({ fetch: async (url, options) => {
     requests += 1;
     assert.equal(url.href, `${target.origin}/files/11/download?download_frd=1`);
     assert.equal(options.mode, "same-origin");
@@ -221,7 +221,7 @@ test("PDF reads accept only bounded, same-origin downloads for the requested fil
   assert.equal(await readCanvasMaterialFile(target, { id: "11", metadata: { downloadUrl: "https://storage.example/files/11/download" } }, "pdf", signal), null);
   assert.equal(await readCanvasMaterialFile(target, { id: "11", metadata: { size: maxMaterialDownloadBytes + 1 } }, "pdf", signal), null);
   assert.deepEqual(Array.from(await readCanvasMaterialFile(target, valid, "pdf", signal)), Array.from(bytes));
-  assert.equal(await readCanvasMaterialFile(target, valid, "pdf", signal), null);
+  assert.equal(await readCanvasMaterialFile(target, valid, "pdf", signal), oversizedCanvasMaterial);
   assert.equal(cancelled, true);
   assert.equal(requests, 2);
 });
@@ -253,6 +253,33 @@ test("a redirected download resolves through the current Canvas site's file API"
   assert.equal(texts.get(candidate), extracted.segments);
   assert.equal(limited, false);
   assert.deepEqual(requests, ["/courses/21/files/11/download", "/api/v1/files/11/public_url", "/api/v1/users/self/profile"]);
+});
+
+test("an initial scan distinguishes files left for later from file failures and limits", async () => {
+  const extraction = { segments: [{ page: 1, text: "Course content" }], truncated: false,
+    coverage: { total: 1, noText: [], hidden: 0, timedOut: false } };
+  const { extractCanvasMaterials } = loadPipeline({
+    async fetch(url) {
+      if (url.pathname === "/api/v1/users/self/profile") return {
+        url: url.href, ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify({ id: target.userId }),
+      };
+      const blocked = url.pathname.endsWith("/2/download");
+      const invalid = url.pathname.endsWith("/3/download");
+      return { url: url.href, ok: !blocked, status: blocked ? 403 : 200,
+        headers: new Headers({ "content-type": "application/pdf" }),
+        body: new Blob([invalid ? "Invalid document" : "%PDF-1.4"]).stream() };
+    },
+    async messageResultsCache(_target, action) {
+      assert.equal(action, "extract-document");
+      return extraction;
+    },
+  });
+  const candidates = Array.from({ length: 7 }, (_, index) => ({ type: "file", id: String(index + 1),
+    label: index === 6 ? "Diagram.png" : "Lecture.pdf", metadata: index === 5 ? { size: 6 * 1024 * 1024 } : {} }));
+  const { fileOutcomes, limited } = await extractCanvasMaterials(target, candidates, "scan-test", signal);
+  assert.equal(limited, true);
+  assert.deepEqual(Array.from(fileOutcomes.values()), ["read", "unavailable", "failed", "read", "deferred", "oversized", "unsupported"]);
 });
 
 test("an unchanged indexed PDF reuses its text without a download or parser call", async () => {

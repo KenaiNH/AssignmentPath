@@ -130,6 +130,7 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
   const deadline = Date.now() + extractionBudgetMs;
   const texts = new Map();
   const lectureCoverage = new Map();
+  const fileOutcomes = new Map();
   let limited = false;
   let interrupted = false;
   let rateLimited = false;
@@ -137,8 +138,9 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
   let checkedPages = false;
 
   async function downloadMaterial(candidate, format) {
-    if (rateLimited || downloads >= maxMaterialDownloads || Date.now() >= deadline) return null;
-    if (!downloadableCanvasMaterial(target, candidate, format)) return null;
+    if (Number(candidate.metadata.size) > materialDownloadLimit(format)) return { outcome: "oversized" };
+    if (!canvasMaterialDownloadUrl(target, candidate)) return { outcome: "unavailable" };
+    if (rateLimited || downloads >= maxMaterialDownloads || Date.now() >= deadline) return { outcome: "deferred" };
     downloads += 1;
     const controller = new AbortController();
     const abortDownload = () => controller.abort();
@@ -157,25 +159,33 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
       signal.removeEventListener("abort", abortDownload);
     }
     signal.throwIfAborted();
-    if (!bytes || Date.now() >= deadline) return null;
+    if (bytes === oversizedCanvasMaterial) return { outcome: "oversized" };
+    if (bytes === unavailableCanvasMaterial) return { outcome: "unavailable" };
+    if (!bytes) return { outcome: "failed" };
+    if (Date.now() >= deadline) return { outcome: "deferred" };
     let text;
     if (bytes === canvasFileRedirect) {
-      if (!hostedUrl) return null;
+      if (!hostedUrl) return { outcome: "unavailable" };
       const hosted = await messageResultsCache(target, "extract-hosted-document", { scanToken, format, url: hostedUrl.href });
       if (hosted.retryStatus) throw new CanvasMaterialDownloadError(undefined, hosted.retryStatus === 429);
+      if (hosted.oversized) return { outcome: "oversized" };
+      if (hosted.unavailable) return { outcome: "unavailable" };
       text = hosted.extracted;
     } else {
       text = await messageResultsCache(target, "extract-document", { scanToken, format, data: encodeCanvasMaterial(bytes) });
     }
     await requireCanvasScanUser(target, signal);
-    return text;
+    return { extraction: text, outcome: text ? "read" : "failed" };
   }
 
   for (const candidate of materialExtractionOrder(target, candidates)) {
     signal.throwIfAborted();
     const page = candidate.type === "page" && typeof candidate.metadata.body === "string";
     const format = page ? "page" : candidate.type === "file" ? canvasFileFormat(candidate) : undefined;
-    if (!format) continue;
+    if (!format) {
+      if (candidate.type === "file") fileOutcomes.set(candidate.id, "unsupported");
+      continue;
+    }
 
     const source = await canvasMaterialVersion(candidate, format);
     let token;
@@ -190,6 +200,7 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
         }
         if (claim.busy) {
           limited = true;
+          if (!page) fileOutcomes.set(candidate.id, "deferred");
           continue;
         }
         token = claim.token;
@@ -203,13 +214,16 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
         }
         extraction = extractCanvasHtmlText(candidate.metadata.body);
       } else if (!extraction) {
-        extraction = await downloadMaterial(candidate, format);
+        const downloaded = await downloadMaterial(candidate, format);
+        extraction = downloaded.extraction;
+        fileOutcomes.set(candidate.id, downloaded.outcome);
       }
       signal.throwIfAborted();
       if (!extraction || extraction.truncated || extraction.coverage?.noText.length
         || extraction.coverage?.ocrLimited || extraction.coverage?.ocrRetry
         || (!page && !extraction.segments.length)) limited = true;
       if (extraction) {
+        if (!page) fileOutcomes.set(candidate.id, "read");
         texts.set(candidate, extraction.segments);
         if (extraction.coverage) lectureCoverage.set(candidate, {
           ...extraction.coverage,
@@ -224,6 +238,7 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
     } catch (error) {
       if (signal.aborted || error instanceof CanvasVerificationError) throw error;
       limited = true;
+      if (!page && !fileOutcomes.has(candidate.id)) fileOutcomes.set(candidate.id, "failed");
       if (error instanceof CanvasMaterialDownloadError) {
         interrupted = true;
         rateLimited ||= error.rateLimited;
@@ -234,5 +249,5 @@ async function extractCanvasMaterials(target, candidates, scanToken, signal) {
       }
     }
   }
-  return { texts, lectureCoverage, limited, interrupted };
+  return { texts, lectureCoverage, fileOutcomes, limited, interrupted, rateLimited };
 }

@@ -16,6 +16,11 @@ function createMaterialsPanel(resourceUrl) {
       <p class="panel-message" hidden></p>
       <ul class="material-links" hidden></ul>
       <p class="panel-message scan-date" hidden>Scanned <time></time></p>
+      <p class="panel-message wider-feedback" hidden></p>
+      <details class="scan-details" hidden>
+        <summary>Scan details</summary>
+        <div class="scan-groups"></div>
+      </details>
       <details class="ranking-comparison" hidden>
         <summary>Compare the top three results</summary>
         <p class="comparison-timing"></p>
@@ -25,6 +30,8 @@ function createMaterialsPanel(resourceUrl) {
         <ol class="hybrid-ranking"></ol>
       </details>
       <div class="panel-actions" hidden>
+        <button class="control search-more" type="button" hidden>Search more course files</button>
+        <button class="control cancel-search" type="button" hidden>Cancel wider search</button>
         <button class="control refresh-materials" type="button">Refresh materials</button>
         <button class="control compare-materials" type="button" hidden>Compare local model</button>
         <button class="control clear-course-results" type="button">Clear saved course results</button>
@@ -51,6 +58,8 @@ function createMaterialsPanel(resourceUrl) {
   const scanDate = element.querySelector(".scan-date");
   const time = scanDate.querySelector("time");
   const actions = element.querySelector(".panel-actions");
+  const searchMore = actions.querySelector(".search-more");
+  const cancelSearch = actions.querySelector(".cancel-search");
   const refresh = actions.querySelector(".refresh-materials");
   const compare = actions.querySelector(".compare-materials");
   const clear = actions.querySelector(".clear-course-results");
@@ -58,6 +67,9 @@ function createMaterialsPanel(resourceUrl) {
   const comparisonTiming = comparisonDetails.querySelector(".comparison-timing");
   const baselineRanking = comparisonDetails.querySelector(".baseline-ranking");
   const hybridRanking = comparisonDetails.querySelector(".hybrid-ranking");
+  const feedback = element.querySelector(".wider-feedback");
+  const scanDetails = element.querySelector(".scan-details");
+  const scans = element.querySelector(".scan-groups");
 
   function setIcon(icon) {
     const theme = element.dataset.theme ?? "light";
@@ -79,7 +91,8 @@ function createMaterialsPanel(resourceUrl) {
 
   function render(state, {
     links = [], status = "", scannedAt, canRefresh = false, canClear = false, canCompare = false,
-    comparison, refreshLabel = "Refresh materials",
+    comparison, refreshLabel = "Refresh materials", canSearchMore = false, searchLabel = "Search more course files",
+    searching = "", canCancelSearch = false, searchFeedback = "", scanGroups = [],
   } = {}) {
     const loading = state === "loading";
     panel.hidden = state === "idle";
@@ -117,14 +130,34 @@ function createMaterialsPanel(resourceUrl) {
       comparisonItems(baselineRanking, baseline);
       comparisonItems(hybridRanking, hybrid);
     }
-    actions.hidden = !canRefresh && !canClear && !canCompare;
+    feedback.textContent = searching || searchFeedback;
+    feedback.hidden = !feedback.textContent;
+    scanDetails.hidden = scanGroups.length === 0;
+    scans.replaceChildren();
+    for (const { label, lines } of scanGroups) {
+      const title = document.createElement("h3");
+      title.textContent = label;
+      const list = document.createElement("ul");
+      for (const line of lines) {
+        const item = document.createElement("li");
+        item.textContent = line;
+        list.append(item);
+      }
+      scans.append(title, list);
+    }
+    const showCancel = Boolean(searching && canCancelSearch);
+    actions.hidden = !canRefresh && !canClear && !canCompare && !canSearchMore && !showCancel;
+    searchMore.hidden = !canSearchMore || Boolean(searching);
+    searchMore.textContent = searchLabel;
+    cancelSearch.hidden = !showCancel;
     refresh.hidden = !canRefresh;
     refresh.textContent = refreshLabel;
     clear.hidden = !canClear;
     compare.hidden = !canCompare;
+    for (const button of [refresh, clear, compare]) button.disabled = Boolean(searching);
     announcement.textContent = loading ? loadingStatus.textContent.trim()
-      : status || (links.length ? `${links.length} related materials found.` : "");
+      : searching || searchFeedback || status || (links.length ? `${links.length} related materials found.` : "");
   }
 
-  return { element, heading, refresh, clear, compare, render, setTheme };
+  return { element, heading, refresh, clear, compare, searchMore, cancelSearch, render, setTheme };
 }

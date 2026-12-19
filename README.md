@@ -13,6 +13,6 @@ AssignmentPath is a Chrome extension that finds related course materials when yo
 
 AssignmentPath uses your Canvas session to find materials linked from the assignment, listed in course modules, or available in course Files. It ranks them using course context and locally extracted text from Canvas pages, PDFs, Word documents, and PowerPoint decks. It can also use local English OCR on some image-only pages and slides.
 
-Results are saved in your browser. Choose **Refresh materials** to run a new scan.
+Results are saved in your browser. Open **Scan details** to see coverage, or choose **Search more course files** to check another batch. **Refresh materials** starts a new scan.
 
 See the [extension documentation](assignmentpath-extension.md) for more details.

@@ -76,6 +76,26 @@ function requireResultsClaim(saved, token) {
   }
 }
 
+function normalizeScanDetails(details, wider = false) {
+  if (!details || typeof details !== "object" || (wider && !widerScanStates.includes(details.state))) return undefined;
+  function counts(value, keys, limit) {
+    const entries = keys.map((key) => [key, value?.[key] ?? 0]);
+    if (entries.some(([, count]) => !Number.isSafeInteger(count) || count < 0 || count > limit)) return null;
+    return Object.fromEntries(entries);
+  }
+  const files = counts(details.files, materialScanOutcomes, 200);
+  const lectureKeys = ["checked", "noText", "skipped", "hidden", "sampledOut", "timedOut"];
+  const pdf = counts(details.pdf, lectureKeys, Number.MAX_SAFE_INTEGER);
+  const slides = counts(details.slides, lectureKeys, Number.MAX_SAFE_INTEGER);
+  if (!files || [pdf, slides].some((unit) => !unit || unit.noText > unit.checked
+    || unit.sampledOut + unit.timedOut > unit.skipped)) return undefined;
+  return { files, pdf, slides, ...(wider ? { state: details.state } : {
+    discoveryLimited: details.discoveryLimited === true,
+    modulesUnavailable: details.modulesUnavailable === true,
+    filesUnavailable: details.filesUnavailable === true,
+  }) };
+}
+
 function normalizeResults(target, result) {
   const { links, scannedAt, coverage, rankingVersion } = result;
   if (!Number.isSafeInteger(scannedAt) || scannedAt <= 0 || scannedAt > 8640000000000000
@@ -92,7 +112,9 @@ function normalizeResults(target, result) {
     const { type, id, label, reason } = link;
     return { type, id, label, reason };
   });
-  return { links: materials, scannedAt, coverage, rankingVersion };
+  const scan = normalizeScanDetails(result.scan);
+  const widerScan = normalizeScanDetails(result.widerScan, true);
+  return { links: materials, scannedAt, coverage, rankingVersion, ...(scan && { scan }), ...(widerScan && { widerScan }) };
 }
 
 function withResultsRecord(target, update) {

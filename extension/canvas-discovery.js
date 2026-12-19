@@ -4,6 +4,8 @@ const maxOverviewHtmlLength = 250000;
 const maxModuleItemLists = 4;
 const courseFileSlots = 4;
 const maxTopicalModuleFiles = 4;
+const widerFilesPageSize = 15;
+const maxWiderFilesPages = 8;
 const genericTitleWords = new Set([
   "assignment", "assignments", "chapter", "discussion", "exam", "for", "homework", "introduction",
   "module", "overview", "part", "practice", "quiz", "reading", "review", "study", "test", "the", "unit", "week",
@@ -246,6 +248,35 @@ function courseFileSearchTerms(overview, topics) {
   return { keywords: forms, queries: firstTopic ? [firstTopic, firstTopic.replace(" ", ""), ...forms] : forms };
 }
 
+function canvasMaterialCandidate(material, reason, source, metadata) {
+  return {
+    ...material, label: material.label.trim().slice(0, 300), reason, source,
+    metadata: {
+      date: metadata.modified_at ?? metadata.updated_at ?? metadata.created_at,
+      updatedAt: metadata.updated_at ?? metadata.modified_at,
+      ...(material.type === "page" ? {
+        pageId: canvasId(metadata.page_id),
+        body: typeof metadata.body === "string" ? metadata.body.slice(0, maxOverviewHtmlLength + 1) : undefined,
+      } : { contentType: metadata["content-type"], filename: metadata.filename, size: metadata.size, downloadUrl: metadata.url }),
+    },
+  };
+}
+
+function unavailableModuleFiles(modules) {
+  const unavailable = new Set();
+  for (const { items } of modules) {
+    for (const item of items) {
+      if (item?.type === "File" && canvasId(item.content_id)) unavailable.add(canvasId(item.content_id));
+    }
+  }
+  for (const { visibleItems } of modules) {
+    for (const item of visibleItems) {
+      if (item.type === "File") unavailable.delete(canvasId(item.content_id));
+    }
+  }
+  return unavailable;
+}
+
 async function discoverCanvasMaterials(target, overview, signal) {
   const courseApi = `/api/v1/courses/${target.courseId}`;
   const now = Date.now();
@@ -255,6 +286,8 @@ async function discoverCanvasMaterials(target, overview, signal) {
   const isOverviewItem = (item) => (item?.type === "Assignment" && overview.assignmentId && canvasId(item.content_id) === overview.assignmentId)
     || (item?.type === "Quiz" && target.targetType === "quiz" && canvasId(item.content_id) === target.targetId);
   let limited = (overview.description?.length ?? 0) > maxOverviewHtmlLength;
+  const unavailableLists = new Set();
+  let excludedFiles = new Set();
   let retriedThrottle = false;
 
   async function read(endpoint) {
@@ -283,6 +316,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
       const response = await read(endpoint);
       if (!response) {
         limited = true;
+        unavailableLists.add(endpoint.pathname.startsWith(`${courseApi}/modules`) ? "modules" : "files");
         return records.length ? records : null;
       }
       if (!Array.isArray(response.data)) throw new Error("Unexpected Canvas list response.");
@@ -301,18 +335,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
       limited = true;
       return;
     }
-    links.set(key, {
-      ...material, label: material.label.trim().slice(0, 300), reason, source,
-      metadata: {
-        date: metadata.modified_at ?? metadata.updated_at ?? metadata.created_at,
-        updatedAt: metadata.updated_at ?? metadata.modified_at,
-        ...(material.type === "page" ? {
-          pageId: canvasId(metadata.page_id),
-          body: typeof metadata.body === "string" ? metadata.body.slice(0, maxOverviewHtmlLength + 1) : undefined,
-        }
-          : { contentType: metadata["content-type"], filename: metadata.filename, size: metadata.size, downloadUrl: metadata.url }),
-      },
-    });
+    links.set(key, canvasMaterialCandidate(material, reason, source, metadata));
   }
 
   async function verifyMaterial(reference, reason, source) {
@@ -374,17 +397,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
     }));
   }
 
-  async function findCourseFiles(modules) {
-    const unavailable = new Set();
-    const visible = new Set();
-    for (const { items, visibleItems } of modules) {
-      for (const item of items) {
-        if (item?.type === "File") unavailable.add(canvasId(item.content_id));
-      }
-      for (const item of visibleItems) {
-        if (item.type === "File") visible.add(canvasId(item.content_id));
-      }
-    }
+  async function findCourseFiles() {
     const matches = new Map();
     const { keywords, queries } = courseFileSearchTerms(overview, topics);
     function collect(files, recent) {
@@ -393,7 +406,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
         const id = canvasId(file.id);
         const label = file.display_name ?? file.filename;
         if (!id || typeof label !== "string" || !label.trim() || matches.has(id) || checked.has(`file:${id}`)
-          || (unavailable.has(id) && !visible.has(id))) continue;
+          || excludedFiles.has(id)) continue;
         if (recent && !materialFileFormat(file["content-type"], file.filename, label)) continue;
         const names = `${label} ${file.filename ?? ""}`;
         const words = new Set(materialTerms(names).map(({ key }) => key));
@@ -452,6 +465,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
     }
 
     const modules = await loadModules();
+    excludedFiles = unavailableModuleFiles(modules);
     const itemsById = new Map(modules.flatMap(({ visibleItems }) => visibleItems).map((item) => [canvasId(item.id), item]));
     for (const reference of references) {
       if (reference.type === "module-item") {
@@ -486,7 +500,7 @@ async function discoverCanvasMaterials(target, overview, signal) {
     const missing = topical.filter(({ reference }) => !checked.has(`file:${reference.id}`));
     if (missing.length > maxTopicalModuleFiles) limited = true;
     await scanModuleMaterials(missing.slice(0, maxTopicalModuleFiles));
-    if (links.size < maxCanvasMaterials) await findCourseFiles(modules);
+    if (links.size < maxCanvasMaterials) await findCourseFiles();
     await scanModuleMaterials([...priorityItems, ...neighboringItems]);
   } catch (error) {
     if (signal.aborted || error instanceof CanvasVerificationError || !links.size) throw error;
@@ -496,6 +510,9 @@ async function discoverCanvasMaterials(target, overview, signal) {
   return {
     incomplete,
     candidates: [...links.values()],
+    excludedFiles,
+    discovery: { limited: limited || incomplete, modulesUnavailable: unavailableLists.has("modules"),
+      filesUnavailable: unavailableLists.has("files") },
     result: {
       // A recent file needs a text match before it can appear in results.
       links: [...links.values()].filter(({ source }) => source !== "course-file")
@@ -505,4 +522,44 @@ async function discoverCanvasMaterials(target, overview, signal) {
       rankingVersion: "canvas-discovery-2",
     },
   };
+}
+
+async function discoverWiderCourseFiles(target, progress, excluded, signal) {
+  const path = `/api/v1/courses/${target.courseId}/files`;
+  const first = new URL(`${path}?per_page=${widerFilesPageSize}&sort=updated_at&order=desc`, target.origin);
+  let { next, pending, visited, seen } = progress ?? { next: first, pending: [], visited: new Set(), seen: new Set() };
+  const fileOutcomes = new Map();
+  if (!pending.length && next && visited.size < maxWiderFilesPages) {
+    const { data, pagination } = await readCanvasApi(target.origin, next, signal);
+    if (!Array.isArray(data) || data.length > widerFilesPageSize) throw new Error("Unexpected Canvas Files response.");
+    visited = new Set(visited).add(next.href);
+    next = nextCanvasPage(pagination, next);
+    if (next && visited.has(next.href)) throw new Error("Repeated Canvas Files page.");
+    seen = new Set(seen);
+    pending = [];
+    const now = Date.now();
+    for (const file of data) {
+      const id = canvasId(file?.id);
+      const label = file?.display_name ?? file?.filename;
+      if (!id || typeof label !== "string" || !label.trim() || seen.has(id) || excluded.has(id)) continue;
+      seen.add(id);
+      if (!canvasResourceAvailable(file, now)) {
+        fileOutcomes.set(id, "unavailable");
+        continue;
+      }
+      const candidate = canvasMaterialCandidate({ type: "file", id, label }, "Found in course Files", "course-file", file);
+      if (canvasFileFormat(candidate)) pending.push(candidate);
+      else fileOutcomes.set(id, "unsupported");
+    }
+  }
+
+  pending = pending.filter(({ id }) => !excluded.has(id));
+  return { candidates: pending.slice(0, maxMaterialDownloads), fileOutcomes,
+    progress: { next, pending: pending.slice(maxMaterialDownloads), visited, seen } };
+}
+
+function widerCourseFilesStatus({ pending, next, visited }) {
+  if (pending.length) return "more";
+  if (!next) return "end";
+  return visited.size < maxWiderFilesPages ? "more" : "limit";
 }

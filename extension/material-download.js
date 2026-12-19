@@ -1,6 +1,8 @@
 const canvasFileServiceOrigin = "https://inst-fs-iad-prod.inscloudgate.net";
 const canvasFileDeliveryOrigin = "https://cdn.inst-fs-iad-prod.inscloudgate.net";
 const maxMaterialDownloadMs = 4500;
+const oversizedCanvasMaterial = Symbol("Canvas file exceeded the download limit");
+const unavailableCanvasMaterial = Symbol("Canvas file is unavailable");
 
 function canvasHostedFileUrl(origin, value) {
   if (typeof origin !== "string" || canvasUrl(origin)?.origin !== origin || typeof value !== "string") return null;
@@ -23,12 +25,19 @@ function canvasFileDeliveryUrl(endpoint, location) {
 async function readMaterialFileBytes(response, endpoint, format) {
   const limit = materialDownloadLimit(format);
   const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if ([403, 404, 410].includes(response.status)) {
+    await response.body?.cancel();
+    return unavailableCanvasMaterial;
+  }
   if (!response.ok || response.redirected || response.url !== endpoint.href || !response.body
     || !(contentType === materialFileMimeTypes[format] || contentType === "application/octet-stream"
-      || (format !== "pdf" && contentType === "application/zip"))
-    || Number(response.headers.get("content-length")) > limit) {
+      || (format !== "pdf" && contentType === "application/zip"))) {
     await response.body?.cancel();
     return null;
+  }
+  if (Number(response.headers.get("content-length")) > limit) {
+    await response.body.cancel();
+    return oversizedCanvasMaterial;
   }
 
   const chunks = [];
@@ -41,7 +50,7 @@ async function readMaterialFileBytes(response, endpoint, format) {
       size += value.byteLength;
       if (size > limit) {
         await reader.cancel();
-        return null;
+        return oversizedCanvasMaterial;
       }
       chunks.push(value);
     }
